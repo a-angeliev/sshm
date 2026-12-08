@@ -113,3 +113,22 @@
   background-color: -st-accent-color;
   border: 1px solid rgba(0,0,0,0.35);
 }
+
+/* right-click menu, unfolds under the server */
+.sshm-row:checked { background-color: rgba(128,128,128,0.12); }
+.sshm-context {
+  margin: 2px 8px 6px 30px;
+  padding: 4px;
+  spacing: 2px;
+  border-radius: 10px;
+  background-color: rgba(128,128,128,0.10);
+  border: 1px solid rgba(128,128,128,0.18);
+}
+.sshm-context-item {
+  padding: 6px 10px;
+  border-radius: 7px;
+  color: inherit;
+}
+.sshm-context-item:hover, .sshm-context-item:focus { background-color: rgba(128,128,128,0.18); }
+.sshm-context-item-box { spacing: 10px; }
+.sshm-context-icon { color: #f6d32d; }

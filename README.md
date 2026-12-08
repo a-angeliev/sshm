@@ -124,7 +124,7 @@ sshm update [--check]             update sshm from GitHub
 
 An icon at the top right. Clicking it opens a search box (focused right away; Enter connects to the first result)
 and the server list with status (🟢 online / 🔴 unreachable / 🟡 via proxy), tags and description.
-Each server has buttons to copy `ssh <alias>`, the full command without an alias (`ssh user@host -p port`)
+Right-click a server for its menu (for now: **Pin to top** / **Unpin**; ★ favorites stay at the top). Each server has buttons to copy `ssh <alias>`, the full command without an alias (`ssh user@host -p port`)
 and the password (if saved). Hover a button for 1 second to see what it does.
 At the top are the buttons for sort order, updates, status check, opening `~/.ssh/config`, and **+** for a new server.
 Clicking a server opens a new Ptyxis window connected to it.

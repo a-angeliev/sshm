@@ -281,7 +281,7 @@ class SshmIndicator extends PanelMenu.Button {
 
         const footer = new St.Label({
             style_class: 'sshm-footer',
-            text: 'Enter — connect to the first · in the terminal: sshm or Alt+S',
+            text: 'Enter — connect to the first · right-click — options · terminal: sshm or Alt+S',
         });
         root.add_child(footer);
     }
@@ -309,6 +309,18 @@ class SshmIndicator extends PanelMenu.Button {
         this._toast(next === 'alpha' ? 'Sort: alphabetical' : 'Sort: recently used');
     }
 
+    async _togglePin(h) {
+        const pin = !h.pinned;
+        try {
+            await run([SSHM, pin ? 'pin' : 'unpin', h.alias]);
+        } catch (e) {
+            Main.notifyError('SSH Manager', e.message);
+            return;
+        }
+        await this._reload();
+        this._toast(pin ? `${h.alias} pinned ★` : `${h.alias} unpinned`);
+    }
+
     async _reload() {
         try {
             const [out, settings] = await Promise.all([
@@ -328,6 +340,7 @@ class SshmIndicator extends PanelMenu.Button {
     }
 
     _render() {
+        this._openContext = null;
         this._list.destroy_all_children();
         this._rows = [];
         const n = this._hosts.length;
@@ -351,9 +364,19 @@ class SshmIndicator extends PanelMenu.Button {
     }
 
     _makeRow(h) {
+        // item = the row + its (hidden) right-click menu right under it
+        const item = new St.BoxLayout({orientation: VERTICAL, x_expand: true});
         const row = new St.BoxLayout({style_class: 'sshm-row', x_expand: true});
+        item.add_child(row);
 
-        const main = new St.Button({style_class: 'sshm-row-main', x_expand: true, can_focus: true});
+        const main = new St.Button({
+            style_class: 'sshm-row-main',
+            x_expand: true,
+            can_focus: true,
+            track_hover: true,
+            // left click connects, right click opens the server's menu
+            button_mask: St.ButtonMask.ONE | St.ButtonMask.THREE,
+        });
         const mainBox = new St.BoxLayout({x_expand: true});
         const dot = new St.Widget({style_class: 'sshm-dot', y_align: Clutter.ActorAlign.CENTER});
         mainBox.add_child(dot);
@@ -378,7 +401,21 @@ class SshmIndicator extends PanelMenu.Button {
         }
         mainBox.add_child(text);
         main.set_child(mainBox);
-        main.connect('clicked', () => this._connect(h));
+        main.connect('clicked', (_b, button) => {
+            this._hideTooltip();
+            if (button === Clutter.BUTTON_SECONDARY)
+                this._toggleContextMenu(h, item);
+            else
+                this._connect(h);
+        });
+        main.connect('notify::hover', () => {
+            if (main.hover)
+                this._scheduleTooltip(main, `Click: connect to ${h.alias} · Right-click: more options`);
+            else
+                this._hideTooltip();
+        });
+        // keyboard: Menu key / Shift+F10 opens the same menu
+        main.connect('popup-menu', () => this._toggleContextMenu(h, item));
         row.add_child(main);
 
         const actions = new St.BoxLayout({style_class: 'sshm-actions', y_align: Clutter.ActorAlign.CENTER});
@@ -396,10 +433,58 @@ class SshmIndicator extends PanelMenu.Button {
         }
         row.add_child(actions);
 
-        row._dot = dot;
-        row._haystack = [h.alias, ...(h.aliases ?? []), h.hostname, h.user, h.desc, ...(h.tags ?? [])];
-        this._list.add_child(row);
-        return row;
+        item._dot = dot;
+        item._haystack = [h.alias, ...(h.aliases ?? []), h.hostname, h.user, h.desc, ...(h.tags ?? [])];
+        item._row = row;
+        item._context = null;
+        this._list.add_child(item);
+        return item;
+    }
+
+    // --- right-click menu ---------------------------------------------------------
+    // GNOME can't open a second popup while this one is open, so — like the
+    // system menu's submenus — the menu unfolds inline under the server.
+    // To add an option, add an entry here: {label, action} (optionally icon).
+    _contextItems(h) {
+        return [
+            {label: h.pinned ? 'Unpin' : 'Pin to top', action: () => this._togglePin(h)},
+        ];
+    }
+
+    _toggleContextMenu(h, item) {
+        const wasOpen = this._openContext === item;
+        this._closeContextMenu();
+        if (wasOpen)
+            return;
+
+        const menu = new St.BoxLayout({orientation: VERTICAL, style_class: 'sshm-context'});
+        for (const entry of this._contextItems(h)) {
+            const box = new St.BoxLayout({style_class: 'sshm-context-item-box'});
+            if (entry.icon)
+                box.add_child(new St.Icon({icon_name: entry.icon, icon_size: 16, style_class: 'sshm-context-icon'}));
+            box.add_child(new St.Label({text: entry.label, y_align: Clutter.ActorAlign.CENTER}));
+            const btn = new St.Button({style_class: 'sshm-context-item', can_focus: true, x_expand: true, child: box});
+            btn.connect('clicked', () => {
+                this._closeContextMenu();   // hide the menu first, then do the action
+                entry.action();
+            });
+            menu.add_child(btn);
+        }
+        item.add_child(menu);
+        item._context = menu;
+        item._row.add_style_pseudo_class('checked');
+        this._openContext = item;
+        menu.get_first_child()?.grab_key_focus();
+    }
+
+    _closeContextMenu() {
+        const item = this._openContext;
+        this._openContext = null;
+        if (!item)
+            return;
+        item._context?.destroy();
+        item._context = null;
+        item._row?.remove_style_pseudo_class('checked');
     }
 
     _filter() {
