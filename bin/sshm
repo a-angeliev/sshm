@@ -1,0 +1,1556 @@
+#!/usr/bin/env python3
+"""sshm — a small SSH manager on top of the standard ~/.ssh/config.
+
+All servers live in ~/.ssh/config (ssh myalias works without sshm too).
+Extra data (description, tags, favorites) is a comment above the Host line:
+
+    # sshm: {"desc": "Production web server", "tags": ["prod"], "pinned": true}
+    Host web-prod
+        HostName 203.0.113.10
+        ...
+
+Passwords (optional) are kept in GNOME Keyring, never in a file.
+"""
+
+import argparse
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from getpass import getpass
+
+# --- askpass mode: ssh calls us to get the password (see push_key) ---------
+if os.environ.get("SSHM_ASKPASS") == "1" and "SSHM_PW" in os.environ:
+    prompt = " ".join(sys.argv[1:]).lower()
+    # Only answer password prompts, never yes/no or passphrase prompts.
+    if "yes/no" not in prompt and "passphrase" not in prompt:
+        print(os.environ["SSHM_PW"])
+        sys.exit(0)
+    sys.exit(1)
+
+HOME = os.path.expanduser("~")
+SSH_DIR = os.path.join(HOME, ".ssh")
+CONFIG = os.environ.get("SSHM_CONFIG", os.path.join(SSH_DIR, "config"))
+KEY_DIR = os.path.join(SSH_DIR, "sshm")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local", "state")), "sshm")
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
+META_PREFIX = "# sshm:"
+# with a non-default config (SSHM_CONFIG), tell ssh to use it too
+SSH_F = ["-F", CONFIG] if "SSHM_CONFIG" in os.environ else []
+KEYRING_SCHEMA = "org.sshm.Password"
+SETTINGS_FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "sshm", "settings.json")
+# setting -> (default value, allowed values, description)
+SETTINGS = {
+    "sort": ("recent", {"recent": "recently used first", "alpha": "alphabetical"},
+             "Sort order (favorites ★ always first)"),
+}
+
+
+def load_settings():
+    res = {k: v[0] for k, v in SETTINGS.items()}
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            saved = json.load(f)
+        res.update({k: v for k, v in saved.items() if k in SETTINGS and v in SETTINGS[k][1]})
+    except (FileNotFoundError, json.JSONDecodeError):
+        pass
+    return res
+
+
+def save_setting(key, value):
+    cur = load_settings()
+    cur[key] = value
+    os.makedirs(os.path.dirname(SETTINGS_FILE), exist_ok=True)
+    tmp = SETTINGS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cur, f, indent=1)
+    os.replace(tmp, SETTINGS_FILE)
+
+# --- colors -----------------------------------------------------------------
+_TTY = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+def c(text, code):
+    return f"\033[{code}m{text}\033[0m" if _TTY else str(text)
+
+
+def bold(t): return c(t, "1")
+def dim(t): return c(t, "2")
+def green(t): return c(t, "32")
+def red(t): return c(t, "31")
+def yellow(t): return c(t, "33")
+def cyan(t): return c(t, "36")
+def magenta(t): return c(t, "35")
+
+
+def die(msg, code=1):
+    print(red("✗ ") + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def ok(msg):
+    print(green("✓ ") + msg)
+
+
+# --- external tools: never assume they exist ------------------------------
+# tool -> (Debian/Ubuntu package, what it is needed for)
+TOOLS = {
+    "ssh": ("openssh-client", "connecting to servers"),
+    "ssh-keygen": ("openssh-client", "creating keys"),
+    "git": ("git", "sshm update"),
+    "wl-copy": ("wl-clipboard", "copying to the clipboard (Wayland)"),
+}
+
+
+def require(*tools):
+    """Exit with a clear install hint if a required program is missing."""
+    missing = [t for t in tools if not shutil.which(t)]
+    if missing:
+        pkgs = sorted({TOOLS.get(t, (t,))[0] for t in missing})
+        die(f"Missing program(s): {', '.join(missing)}. Install with: sudo apt install {' '.join(pkgs)}")
+
+
+def has_secret_lib():
+    try:
+        import gi
+        gi.require_version("Secret", "1")
+        from gi.repository import Secret  # noqa: F401
+        return True
+    except (ImportError, ValueError):
+        return False
+
+
+def info(msg):
+    print(cyan("→ ") + msg)
+
+
+def warn(msg):
+    print(yellow("! ") + msg, file=sys.stderr)
+
+
+def ask(prompt, default=None):
+    suffix = f" [{default}]" if default not in (None, "") else ""
+    try:
+        val = input(f"{cyan('?')} {prompt}{suffix}: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        sys.exit(130)
+    return val or (default if default is not None else "")
+
+
+def confirm(prompt, default=True):
+    hint = "Y/n" if default else "y/N"
+    val = ask(f"{prompt} ({hint})").lower()
+    if not val:
+        return default
+    return val in ("y", "yes", "д", "да")
+
+
+# ==========================================================================
+#  SSH config: read and write without breaking anything that exists
+# ==========================================================================
+
+BLOCK_RE = re.compile(r"^\s*(host|match)\s+(.*)$", re.I)
+KV_RE = re.compile(r"^\s*([A-Za-z]+)\s*(?:=\s*|\s+)(.*?)\s*$")
+
+
+class HostEntry:
+    def __init__(self):
+        self.alias = ""
+        self.patterns = []
+        self.options = {}      # lower-case key -> (OriginalKey, value)
+        self.meta = {}
+        self.file = CONFIG
+        self.start = 0         # first line of the block (incl. the sshm comment)
+        self.host_line = 0     # the "Host" line
+        self.end = 0           # line after the end of the block (exclusive)
+
+    def opt(self, key, default=""):
+        return self.options.get(key.lower(), (key, default))[1]
+
+    @property
+    def hostname(self): return self.opt("HostName") or self.alias
+    @property
+    def user(self): return self.opt("User")
+    @property
+    def port(self): return self.opt("Port") or "22"
+    @property
+    def identity(self): return self.opt("IdentityFile")
+    @property
+    def desc(self): return self.meta.get("desc", "")
+    @property
+    def tags(self): return self.meta.get("tags", [])
+    @property
+    def pinned(self): return bool(self.meta.get("pinned"))
+
+    def full_command(self):
+        """A command that works without the alias in a config (other machine/colleague)."""
+        cmd = f"ssh {self.user + '@' if self.user else ''}{self.hostname}"
+        if self.port != "22":
+            cmd += f" -p {self.port}"
+        if self.opt("ProxyJump"):
+            cmd += f" -J {self.opt('ProxyJump')}"
+        return cmd
+
+    def target(self):
+        u = f"{self.user}@" if self.user else ""
+        p = f":{self.port}" if self.port != "22" else ""
+        return f"{u}{self.hostname}{p}"
+
+    def to_dict(self, state=None):
+        st = (state or {}).get("used", {}).get(self.alias, {})
+        return {
+            "alias": self.alias,
+            "aliases": self.patterns,
+            "hostname": self.hostname,
+            "user": self.user,
+            "port": self.port,
+            "identity": self.identity,
+            "proxyjump": self.opt("ProxyJump"),
+            "desc": self.desc,
+            "tags": self.tags,
+            "pinned": self.pinned,
+            "file": self.file,
+            "managed": self.identity.startswith("~/.ssh/sshm/") or KEY_DIR in os.path.expanduser(self.identity),
+            "last_used": st.get("last", 0),
+            "use_count": st.get("count", 0),
+            "command": f"ssh {self.alias}",
+            "full_command": self.full_command(),
+        }
+
+
+def is_wildcard(pattern):
+    return any(ch in pattern for ch in "*?!")
+
+
+def read_lines(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().splitlines()
+    except FileNotFoundError:
+        return []
+
+
+def parse_file(path, seen=None):
+    """Return HostEntry list from the file (+ Include files)."""
+    seen = seen if seen is not None else set()
+    real = os.path.realpath(path)
+    if real in seen:
+        return []
+    seen.add(real)
+    lines = read_lines(path)
+    entries, cur = [], None
+    includes = []
+    for i, raw in enumerate(lines):
+        m = BLOCK_RE.match(raw)
+        if m:
+            if cur:
+                cur.end = _block_end(lines, cur.host_line, i)
+                entries.append(cur)
+                cur = None
+            if m.group(1).lower() == "host":
+                pats = shlex.split(m.group(2), comments=True)
+                cur = HostEntry()
+                cur.patterns = [p for p in pats if not is_wildcard(p)]
+                cur.alias = cur.patterns[0] if cur.patterns else ""
+                cur.file, cur.host_line = path, i
+                # metadata: consecutive "# sshm:" lines right above Host
+                j = i
+                while j > 0 and lines[j - 1].strip().startswith(META_PREFIX):
+                    j -= 1
+                    try:
+                        cur.meta.update(json.loads(lines[j].strip()[len(META_PREFIX):]))
+                    except json.JSONDecodeError:
+                        pass
+                cur.start = j
+            continue
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        kv = KV_RE.match(raw)
+        if not kv:
+            continue
+        key, val = kv.group(1), kv.group(2)
+        if len(val) >= 2 and val[0] == val[-1] == '"':
+            val = val[1:-1]
+        if key.lower() == "include":
+            includes.extend(val.split())
+        elif cur is not None and key.lower() not in cur.options:
+            cur.options[key.lower()] = (key, val)   # ssh: first value wins
+    if cur:
+        cur.end = _block_end(lines, cur.host_line, len(lines))
+        entries.append(cur)
+    for inc in includes:
+        inc = os.path.expanduser(inc)
+        if not os.path.isabs(inc):
+            inc = os.path.join(SSH_DIR, inc)
+        for p in sorted(glob.glob(inc)):
+            entries.extend(parse_file(p, seen))
+    return entries
+
+
+def _block_end(lines, host_line, nxt):
+    """A block ends before the blank lines/comments that precede the next block."""
+    end = nxt
+    while end > host_line + 1 and (not lines[end - 1].strip() or lines[end - 1].strip().startswith("#")):
+        end -= 1
+    return end
+
+
+def load_hosts():
+    return [e for e in parse_file(CONFIG) if e.alias]
+
+
+def find_host(alias, hosts=None):
+    hosts = hosts if hosts is not None else load_hosts()
+    for h in hosts:
+        if alias in h.patterns:
+            return h
+    return None
+
+
+def backup_config(path=CONFIG):
+    if not os.path.exists(path):
+        return None
+    bdir = os.path.join(STATE_DIR, "backups")
+    os.makedirs(bdir, mode=0o700, exist_ok=True)
+    dst = os.path.join(bdir, f"{os.path.basename(path)}.{time.strftime('%Y%m%d-%H%M%S')}-{int(time.time() * 1000) % 1000:03d}")
+    shutil.copy2(path, dst)
+    # keep the last 30 backups
+    olds = sorted(glob.glob(os.path.join(bdir, "*")))
+    for old in olds[:-30]:
+        os.remove(old)
+    return dst
+
+
+def write_lines(path, lines):
+    backup_config(path)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = path + ".sshm-tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines).rstrip("\n") + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def render_block(alias, options, meta, extra_patterns=()):
+    out = []
+    meta = {k: v for k, v in meta.items() if v not in (None, "", [], False)}
+    if meta:
+        out.append(f"{META_PREFIX} {json.dumps(meta, ensure_ascii=False)}")
+    out.append("Host " + " ".join([alias, *extra_patterns]))
+    for key, val in options:
+        if val not in (None, ""):
+            out.append(f"    {key} {val}")
+    return out
+
+
+def insert_block(block):
+    """Add a block. Put it before the first wildcard block (Host *) so its
+    values are not shadowed by the general settings."""
+    lines = read_lines(CONFIG)
+    insert_at = len(lines)
+    for i, raw in enumerate(lines):
+        m = BLOCK_RE.match(raw)
+        if m and m.group(1).lower() == "host":
+            pats = shlex.split(m.group(2), comments=True)
+            if pats and all(is_wildcard(p) for p in pats):
+                insert_at = i
+                while insert_at > 0 and lines[insert_at - 1].strip().startswith("#"):
+                    insert_at -= 1
+                break
+        elif m:  # Match block
+            insert_at = i
+            break
+    chunk = list(block) + [""]
+    if insert_at > 0 and lines[insert_at - 1].strip():
+        chunk = [""] + chunk
+    lines[insert_at:insert_at] = chunk
+    while lines and not lines[-1].strip():
+        lines.pop()
+    write_lines(CONFIG, lines)
+
+
+def update_block(entry, new_options=None, new_meta=None, new_alias=None):
+    """Rewrite only the Host line, the metadata and the given options; everything
+    else in the block (comments, unknown options) stays as it is."""
+    lines = read_lines(entry.file)
+    body = lines[entry.host_line + 1:entry.end]
+    new_options = new_options or {}
+    done = set()
+    new_body = []
+    for raw in body:
+        kv = KV_RE.match(raw) if raw.strip() and not raw.strip().startswith("#") else None
+        if kv and kv.group(1).lower() in {k.lower() for k in new_options}:
+            k = next(k for k in new_options if k.lower() == kv.group(1).lower())
+            if k.lower() in done:
+                continue
+            done.add(k.lower())
+            if new_options[k] not in (None, ""):
+                indent = re.match(r"^\s*", raw).group(0) or "    "
+                new_body.append(f"{indent}{kv.group(1)} {new_options[k]}")
+            continue
+        new_body.append(raw)
+    for k, v in new_options.items():
+        if k.lower() not in done and v not in (None, ""):
+            new_body.append(f"    {k} {v}")
+    meta = dict(entry.meta)
+    if new_meta is not None:
+        meta.update(new_meta)
+    meta = {k: v for k, v in meta.items() if v not in (None, "", [], False)}
+    head = []
+    if meta:
+        head.append(f"{META_PREFIX} {json.dumps(meta, ensure_ascii=False)}")
+    host_raw = lines[entry.host_line]
+    if new_alias:
+        pats = [new_alias if p == entry.alias else p for p in shlex.split(BLOCK_RE.match(host_raw).group(2), comments=True)]
+        host_raw = "Host " + " ".join(pats)
+    head.append(host_raw)
+    lines[entry.start:entry.end] = head + new_body
+    write_lines(entry.file, lines)
+
+
+def remove_block(entry):
+    lines = read_lines(entry.file)
+    del lines[entry.start:entry.end]
+    # collapse double blank lines left after removal
+    out = []
+    for ln in lines:
+        if not ln.strip() and out and not out[-1].strip():
+            continue
+        out.append(ln)
+    write_lines(entry.file, out)
+
+
+# ==========================================================================
+#  State (recently used) and keyring
+# ==========================================================================
+
+def load_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {"used": {}}
+
+
+def save_state(state):
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, STATE_FILE)
+
+
+def record_use(alias):
+    st = load_state()
+    u = st.setdefault("used", {}).setdefault(alias, {"count": 0})
+    u["count"] = u.get("count", 0) + 1
+    u["last"] = int(time.time())
+    save_state(st)
+
+
+def rename_state(old, new):
+    st = load_state()
+    if old in st.get("used", {}):
+        st["used"][new] = st["used"].pop(old)
+        save_state(st)
+
+
+def _secret():
+    try:
+        import gi
+        gi.require_version("Secret", "1")
+        from gi.repository import Secret
+    except (ImportError, ValueError):
+        die("libsecret is missing (python3-gi + gir1.2-secret-1). Install: sudo apt install gir1.2-secret-1")
+    schema = Secret.Schema.new(KEYRING_SCHEMA, Secret.SchemaFlags.NONE,
+                               {"alias": Secret.SchemaAttributeType.STRING})
+    return Secret, schema
+
+
+def pw_get(alias):
+    Secret, schema = _secret()
+    return Secret.password_lookup_sync(schema, {"alias": alias}, None)
+
+
+def pw_set(alias, password):
+    Secret, schema = _secret()
+    Secret.password_store_sync(schema, {"alias": alias}, Secret.COLLECTION_DEFAULT,
+                               f"SSH password: {alias}", password, None)
+
+
+def pw_del(alias):
+    Secret, schema = _secret()
+    return Secret.password_clear_sync(schema, {"alias": alias}, None)
+
+
+def has_passwords(aliases):
+    """Which aliases have a password — with a single keyring query."""
+    try:
+        Secret, schema = _secret()
+        items = Secret.password_search_sync(schema, {}, Secret.SearchFlags.ALL, None)
+        found = {it.get_attributes().get("alias") for it in items}
+        return {a for a in aliases if a in found}
+    except SystemExit:
+        return set()
+    except Exception:
+        return set()
+
+
+def clipboard_copy(text, clear_after=None):
+    if shutil.which("wl-copy") and os.environ.get("WAYLAND_DISPLAY"):
+        subprocess.run(["wl-copy"], input=text.encode(), check=False)
+        if clear_after:
+            subprocess.Popen(["sh", "-c", f"sleep {int(clear_after)}; wl-copy --clear"],
+                             start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    if shutil.which("xclip"):
+        subprocess.run(["xclip", "-selection", "clipboard"], input=text.encode(), check=False)
+        return True
+    return False
+
+
+# ==========================================================================
+#  Network: status and key upload
+# ==========================================================================
+
+def effective(alias):
+    """The effective values ssh would use (ssh -G)."""
+    try:
+        out = subprocess.run(["ssh", *SSH_F, "-G", alias], capture_output=True, text=True, timeout=5).stdout
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return {}
+    res = {}
+    for ln in out.splitlines():
+        k, _, v = ln.partition(" ")
+        res.setdefault(k, v)
+    return res
+
+
+def check_one(entry, timeout=2.0):
+    eff = effective(entry.alias)
+    host, port = eff.get("hostname", entry.hostname), int(eff.get("port", entry.port) or 22)
+    if eff.get("proxyjump", "none") != "none" or eff.get("proxycommand", "none") != "none":
+        return entry.alias, "proxy", None
+    t0 = time.time()
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return entry.alias, "up", int((time.time() - t0) * 1000)
+    except OSError:
+        return entry.alias, "down", None
+
+
+def check_all(hosts, timeout=2.0):
+    with ThreadPoolExecutor(max_workers=min(32, max(1, len(hosts)))) as ex:
+        return {a: (s, ms) for a, s, ms in ex.map(lambda h: check_one(h, timeout), hosts)}
+
+
+def ssh_base_opts(port):
+    return ["-p", str(port), "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10"]
+
+
+def run_with_password(cmd, password, **kw):
+    """Run ssh, feeding the password via SSH_ASKPASS (no sshpass)."""
+    env = dict(os.environ)
+    if password:
+        env.update(SSH_ASKPASS=os.path.realpath(__file__), SSH_ASKPASS_REQUIRE="force",
+                   SSHM_ASKPASS="1", SSHM_PW=password, DISPLAY=env.get("DISPLAY", ":0"))
+        cmd = cmd[:1] + ["-o", "NumberOfPasswordPrompts=1"] + cmd[1:]
+    return subprocess.run(cmd, env=env, **kw)
+
+
+def push_key(user_host, port, pubkey, password):
+    key = pubkey.strip()
+    remote = (
+        "umask 077; mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && "
+        f"(grep -qxF {shlex.quote(key)} ~/.ssh/authorized_keys || echo {shlex.quote(key)} >> ~/.ssh/authorized_keys) && "
+        "chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys"
+    )
+    cmd = ["ssh", *ssh_base_opts(port), "-o", "IdentitiesOnly=yes",
+           "-o", "PreferredAuthentications=password,keyboard-interactive", user_host, remote]
+    return run_with_password(cmd, password, capture_output=bool(password), text=True)
+
+
+def test_key(user_host, port, keyfile):
+    cmd = ["ssh", *ssh_base_opts(port), "-i", keyfile, "-o", "IdentitiesOnly=yes",
+           "-o", "BatchMode=yes", "-o", "PreferredAuthentications=publickey", user_host, "true"]
+    return subprocess.run(cmd, capture_output=True, text=True).returncode == 0
+
+
+def revoke_key(alias, pubkey):
+    key = pubkey.strip().split()
+    if len(key) < 2:
+        return False
+    # remove the line containing the base64 part of the key
+    remote = (f"f=~/.ssh/authorized_keys; [ -f $f ] && grep -vF {shlex.quote(key[1])} $f > $f.sshm && "
+              "cat $f.sshm > $f && rm -f $f.sshm")
+    return subprocess.run(["ssh", *SSH_F, "-o", "ConnectTimeout=10", alias, remote]).returncode == 0
+
+
+# ==========================================================================
+#  Fuzzy search + interactive picker (curses, no fzf)
+# ==========================================================================
+
+def fuzzy_score(query, text):
+    """>0 if all chars of query appear in text in order. Higher = better."""
+    if not query:
+        return 1
+    q, t = query.lower(), text.lower()
+    if q in t:
+        return 1000 - t.index(q) + (500 if t.startswith(q) else 0)
+    score, pos, prev = 0, 0, -2
+    for ch in q:
+        idx = t.find(ch, pos)
+        if idx < 0:
+            return 0
+        score += 10 if idx == prev + 1 else 1
+        prev, pos = idx, idx + 1
+    return score
+
+
+def search_hosts(hosts, query, state=None):
+    state = state or load_state()
+    used = state.get("used", {})
+    res = []
+    for h in hosts:
+        fields = [f for f in (*h.patterns, h.hostname, h.user, h.desc, *h.tags) if f]
+        hay = " ".join(fields).lower()
+        s = fuzzy_score(query, h.alias) * 2
+        if query.lower() in hay:   # substring may be anywhere
+            s = max(s, fuzzy_score(query, hay))
+        s = max([s] + [fuzzy_score(query, f) for f in fields])  # scattered letters: within one field
+        if s:
+            res.append((s, h))
+    recent = load_settings()["sort"] == "recent"
+
+    def last(h):
+        return -used.get(h.alias, {}).get("last", 0) if recent else 0
+
+    if query:
+        res.sort(key=lambda x: (-x[0], not x[1].pinned, last(x[1]), x[1].alias))
+    else:
+        res.sort(key=lambda x: (not x[1].pinned, last(x[1]), x[1].alias))
+    return [h for _, h in res]
+
+
+def picker(hosts, query=""):
+    import curses
+    import locale
+    locale.setlocale(locale.LC_ALL, "")
+    state = load_state()
+    os.environ.setdefault("ESCDELAY", "25")
+    result = {"alias": None, "action": "connect"}
+
+    def run(scr):
+        curses.curs_set(1)
+        curses.use_default_colors()
+        for i, col in enumerate([curses.COLOR_CYAN, curses.COLOR_GREEN, curses.COLOR_YELLOW,
+                                 curses.COLOR_MAGENTA, curses.COLOR_BLUE], start=1):
+            curses.init_pair(i, col, -1)
+        q, sel, top = query, 0, 0
+        while True:
+            items = search_hosts(hosts, q, state)
+            sel = max(0, min(sel, len(items) - 1))
+            scr.erase()
+            H, W = scr.getmaxyx()
+            rows = max(1, H - 4)
+            if sel < top:
+                top = sel
+            if sel >= top + rows:
+                top = sel - rows + 1
+            aw = min(max([len(h.alias) for h in hosts] + [5]) + 2, 28)
+            tw = min(max([len(h.target()) for h in hosts] + [6]) + 2, 40)
+            for i, h in enumerate(items[top:top + rows]):
+                y, cur = i + 2, (top + i) == sel
+                attr = curses.A_REVERSE if cur else 0
+                star = "★ " if h.pinned else "  "
+                line = f"{'▌' if cur else ' '}{star}"
+                try:
+                    scr.addnstr(y, 0, line.ljust(W), W, attr | curses.color_pair(3))
+                    scr.addnstr(y, 3, h.alias.ljust(aw), max(0, W - 3), attr | curses.A_BOLD | curses.color_pair(1))
+                    x = 3 + aw
+                    scr.addnstr(y, x, h.target().ljust(tw), max(0, W - x), attr | curses.color_pair(2))
+                    x += tw
+                    tags = " ".join(f"#{t}" for t in h.tags)
+                    rest = (h.desc + ("  " + tags if tags else "")).strip()
+                    if x < W:
+                        scr.addnstr(y, x, rest, max(0, W - x - 1), attr | curses.A_DIM)
+                except curses.error:
+                    pass
+            if not items:
+                scr.addnstr(2, 3, "No matches.", W - 4, curses.A_DIM)
+            help_ = " Enter connect · Tab details · Ctrl-Y copy · Ctrl-P ★ · Esc quit "
+            count = f" {len(items)}/{len(hosts)} "
+            try:
+                scr.addnstr(H - 1, 0, help_[:W - 1], W - 1, curses.A_DIM)
+                scr.addnstr(0, 0, "  SSH ", W, curses.A_BOLD | curses.color_pair(4))
+                scr.addnstr(0, 6, "❯ " + q, W - 7, curses.A_BOLD)
+                scr.addnstr(0, max(0, W - len(count) - 1), count, len(count), curses.A_DIM)
+                scr.move(0, min(W - 1, 8 + len(q)))
+            except curses.error:
+                pass
+            scr.refresh()
+            try:
+                ch = scr.get_wch()
+            except KeyboardInterrupt:
+                return
+            except curses.error:
+                continue
+            if ch in ("\x1b", "\x03", "\x07"):
+                return
+            if ch in ("\n", "\r", curses.KEY_ENTER) and items:
+                result["alias"] = items[sel].alias
+                return
+            if ch == "\t" and items:
+                result.update(alias=items[sel].alias, action="info")
+                return
+            if ch == "\x19" and items:  # Ctrl-Y
+                result.update(alias=items[sel].alias, action="copy")
+                return
+            if ch == "\x10" and items:  # Ctrl-P
+                h = items[sel]
+                h.meta["pinned"] = not h.pinned
+                update_block(h, new_meta={"pinned": h.meta["pinned"]})
+                hosts[:] = load_hosts()
+                continue
+            if ch in (curses.KEY_UP, "\x0b"):
+                sel -= 1
+            elif ch in (curses.KEY_DOWN, "\x0e"):
+                sel += 1
+            elif ch == curses.KEY_PPAGE:
+                sel -= rows
+            elif ch == curses.KEY_NPAGE:
+                sel += rows
+            elif ch in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+                q, sel = q[:-1], 0
+            elif ch == "\x15":  # Ctrl-U
+                q, sel = "", 0
+            elif ch == "\x17":  # Ctrl-W
+                q, sel = q.rstrip().rpartition(" ")[0], 0
+            elif isinstance(ch, str) and ch.isprintable():
+                q, sel = q + ch, 0
+
+    try:
+        curses.wrapper(run)
+    except KeyboardInterrupt:
+        pass
+    return result
+
+
+# ==========================================================================
+#  Commands
+# ==========================================================================
+
+def slugify(text):
+    s = re.sub(r"[^A-Za-z0-9._-]+", "-", text).strip("-").lower()
+    return s or "server"
+
+
+def parse_target(target):
+    user, port = "", None
+    if "@" in target:
+        user, target = target.rsplit("@", 1)
+    m = re.match(r"^\[(.+)\](?::(\d+))?$", target)  # [ipv6]:port
+    if m:
+        target, port = m.group(1), m.group(2)
+    elif target.count(":") == 1:
+        target, port = target.split(":")
+    return user, target, port
+
+
+def default_alias(host):
+    if re.match(r"^[\d.]+$", host) or ":" in host:
+        return ""
+    parts = host.split(".")
+    return slugify(parts[0] if len(parts) > 2 else host.replace(".", "-"))
+
+
+def cmd_add(a):
+    require("ssh", "ssh-keygen")
+    hosts = load_hosts()
+    while not a.target:
+        a.target = ask("Server address ([user@]host[:port])")
+    user, host, port = parse_target(a.target)
+    port = a.port or port or "22"
+    user = a.user or user or ask("Server user", os.environ.get("USER", "root"))
+    alias = a.alias or ask("Alias (short name)", default_alias(host)) or default_alias(host)
+    while not alias or find_host(alias, hosts) or not re.match(r"^[A-Za-z0-9._-]+$", alias):
+        if alias and find_host(alias, hosts):
+            warn(f"Alias '{alias}' already exists ({find_host(alias, hosts).target()}).")
+        elif alias:
+            warn("Only letters, digits, '.', '_' and '-' are allowed.")
+        if not sys.stdin.isatty():
+            die("A unique alias is required (-a).")
+        alias = ask("Alias")
+    desc = a.desc if a.desc is not None else ask("Description (optional)", "")
+    tags = [t.strip() for t in (a.tags if a.tags is not None else ask("Tags, comma-separated (optional)", "")).split(",") if t.strip()]
+    user_host = f"{user}@{host}"
+
+    print()
+    info(f"{bold(alias)} → {user_host}:{port}")
+    if not a.jump:
+        try:
+            socket.create_connection((host, int(port)), timeout=8).close()
+        except OSError as e:
+            die(f"Server is not responding at {host}:{port} ({e.strerror or e}).")
+
+    # 1. key
+    os.makedirs(KEY_DIR, mode=0o700, exist_ok=True)
+    created_key = False
+    if a.key:
+        keyfile = os.path.expanduser(a.key)
+        if not os.path.exists(keyfile + ".pub"):
+            die(f"Public key {keyfile}.pub not found")
+        info(f"Using existing key {keyfile}")
+    else:
+        keyfile = os.path.join(KEY_DIR, f"{alias}_ed25519")
+        if os.path.exists(keyfile):
+            info(f"Key {keyfile} already exists — using it")
+        else:
+            kg = ["ssh-keygen", "-q", "-t", "ed25519", "-f", keyfile, "-C", f"sshm:{alias}@{socket.gethostname()}"]
+            if not a.passphrase:
+                kg += ["-N", ""]
+            if subprocess.run(kg).returncode != 0:
+                die("ssh-keygen failed.")
+            created_key = True
+            ok(f"Created key {dim(keyfile)}")
+    with open(keyfile + ".pub", encoding="utf-8") as f:
+        pubkey = f.read()
+
+    def rollback(msg):
+        if created_key:
+            for p in (keyfile, keyfile + ".pub"):
+                if os.path.exists(p):
+                    os.remove(p)
+        die(msg)
+
+    # 2. upload the key
+    password = ""
+    if test_key(user_host, port, keyfile):
+        ok("Key is already on the server")
+    else:
+        try:
+            password = getpass(f"{cyan('?')} Password for {user_host}: ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            rollback("Aborted.")
+        info("Uploading the public key to the server…")
+        r = push_key(user_host, port, pubkey, password)
+        if r.returncode != 0:
+            err = (getattr(r, "stderr", "") or "").strip()
+            if err:
+                print(dim(err), file=sys.stderr)
+            rollback("Failed to upload the key (wrong password, or the server does not allow password login).")
+        ok("Key uploaded")
+        # 3. test
+        if not test_key(user_host, port, keyfile):
+            rollback("The key was uploaded but logging in with it does not work. Check the sshd settings.")
+    ok("Key login works")
+
+    # 4. config
+    if not os.path.exists(CONFIG):
+        os.makedirs(SSH_DIR, mode=0o700, exist_ok=True)
+    key_cfg = keyfile.replace(HOME, "~", 1)
+    opts = [("HostName", host), ("User", user), ("Port", port if port != "22" else ""),
+            ("IdentityFile", key_cfg), ("IdentitiesOnly", "yes")]
+    if a.jump:
+        opts.append(("ProxyJump", a.jump))
+    insert_block(render_block(alias, opts, {"desc": desc, "tags": tags}))
+    ok(f"Added to {dim(CONFIG)}")
+
+    # 5. password in keyring
+    if password and (a.save_password or (a.save_password is None and sys.stdin.isatty()
+                                         and confirm("Save the password in GNOME Keyring (for sudo)?", False))):
+        pw_set(alias, password)
+        ok("Password saved in keyring (sshm pass " + alias + ")")
+
+    print()
+    record_use(alias)   # the new server goes to the top
+    print(f"  Connect: {bold(green('ssh ' + alias))}   or   {bold(green('sshm ' + alias))}")
+    if a.connect:
+        record_use(alias)
+        os.execvp("ssh", ["ssh", *SSH_F, alias])
+
+
+def fmt_ago(ts):
+    if not ts:
+        return ""
+    d = int(time.time() - ts)
+    for unit, sec in (("y", 31536000), ("mo", 2592000), ("d", 86400), ("h", 3600), ("min", 60)):
+        if d >= sec:
+            return f"{d // sec}{unit} ago"
+    return "just now"
+
+
+def cmd_ls(a):
+    hosts = load_hosts()
+    state = load_state()
+    if a.query:
+        hosts = search_hosts(hosts, a.query, state)
+    else:
+        hosts = search_hosts(hosts, "", state)
+    if a.tag:
+        hosts = [h for h in hosts if a.tag in h.tags]
+    if a.json:
+        pw = has_passwords([h.alias for h in hosts])
+        data = []
+        for h in hosts:
+            d = h.to_dict(state)
+            d["has_password"] = h.alias in pw
+            data.append(d)
+        print(json.dumps(data, ensure_ascii=False))
+        return
+    if a.names:
+        for h in hosts:
+            print(h.alias)
+        return
+    if not hosts:
+        print(dim("No servers. Add one with: sshm add user@host"))
+        return
+    status = check_all(hosts, 1.5) if a.status else {}
+    aw = max(len(h.alias) for h in hosts) + 2
+    tw = max(len(h.target()) for h in hosts) + 2
+    for h in hosts:
+        dot = ""
+        if a.status:
+            s, ms = status.get(h.alias, ("?", None))
+            dot = {"up": green("●"), "down": red("●"), "proxy": yellow("◌")}.get(s, dim("?")) + " "
+        star = yellow("★") if h.pinned else " "
+        tags = " ".join(magenta("#" + t) for t in h.tags)
+        print(f"{dot}{star} {bold(cyan(h.alias.ljust(aw)))}{green(h.target().ljust(tw))}{h.desc} {tags}".rstrip())
+    print(dim(f"\n{len(hosts)} servers · sshm to search · sshm info <alias> for details"))
+
+
+def cmd_info(a):
+    h = find_host(a.alias) or die(f"No server '{a.alias}'.")
+    state = load_state()
+    d = h.to_dict(state)
+    eff = effective(h.alias)
+    rows = [
+        ("Alias", bold(cyan(h.alias)) + (dim("  (" + ", ".join(h.patterns[1:]) + ")") if len(h.patterns) > 1 else "")),
+        ("Description", h.desc or dim("—")),
+        ("Tags", " ".join(magenta("#" + t) for t in h.tags) or dim("—")),
+        ("Host", eff.get("hostname", h.hostname)),
+        ("User", eff.get("user", h.user)),
+        ("Port", eff.get("port", h.port)),
+        ("Key", h.identity or dim("(default)")),
+    ]
+    if h.opt("ProxyJump"):
+        rows.append(("ProxyJump", h.opt("ProxyJump")))
+    key = os.path.expanduser(h.identity) if h.identity else ""
+    if key and os.path.exists(key + ".pub") and shutil.which("ssh-keygen"):
+        fp = subprocess.run(["ssh-keygen", "-lf", key + ".pub"], capture_output=True, text=True).stdout.split()
+        if len(fp) > 1:
+            rows.append(("Fingerprint", dim(fp[1])))
+    rows.append(("Password", green("in keyring") if h.alias in has_passwords([h.alias]) else dim("none")))
+    rows.append(("Used", f"{d['use_count']} times, last {fmt_ago(d['last_used'])}" if d["use_count"] else dim("never")))
+    rows.append(("File", dim(f"{h.file}:{h.host_line + 1}")))
+    rows.append(("Command", green(f"ssh {h.alias}")))
+    rows.append(("No alias", green(h.full_command())))
+    for k, v in rows:
+        print(f"  {dim(k.ljust(12))} {v}")
+
+
+def cmd_connect(a):
+    require("ssh")
+    h = find_host(a.alias)
+    if not h:
+        hosts = load_hosts()
+        matches = search_hosts(hosts, a.alias)
+        if len(matches) == 1:
+            h = matches[0]
+        elif not matches:
+            die(f"No server matches '{a.alias}'.")
+        elif sys.stdin.isatty():
+            r = picker(hosts, a.alias)
+            return handle_pick(r)
+        else:
+            die(f"'{a.alias}' is ambiguous: " + ", ".join(m.alias for m in matches[:8]))
+    record_use(h.alias)
+    print(dim(f"→ ssh {h.alias}  ({h.target()})" + (f" — {h.desc}" if h.desc else "")))
+    if a.hold:
+        rc = subprocess.run(["ssh", *SSH_F, h.alias, *a.cmd]).returncode
+        if rc not in (0, 130):
+            try:
+                input(red(f"\nssh exited with code {rc}. Press Enter to close…"))
+            except (EOFError, KeyboardInterrupt):
+                pass
+        sys.exit(rc)
+    os.execvp("ssh", ["ssh", *SSH_F, h.alias, *a.cmd])
+
+
+def handle_pick(r):
+    if not r["alias"]:
+        return
+    if r["action"] == "info":
+        cmd_info(argparse.Namespace(alias=r["alias"]))
+    elif r["action"] == "copy":
+        if clipboard_copy(f"ssh {r['alias']}"):
+            ok(f"Copied: ssh {r['alias']}")
+        else:
+            print(f"ssh {r['alias']}")
+    else:
+        cmd_connect(argparse.Namespace(alias=r["alias"], hold=False, cmd=[]))
+
+
+def cmd_pick(a):
+    hosts = load_hosts()
+    if not hosts:
+        die("No servers. Add one with: sshm add user@host")
+    if not sys.stdin.isatty():
+        die("The picker needs a terminal.")
+    saved = None
+    if not sys.stdout.isatty():   # called via $(...): draw directly on the terminal
+        sys.stdout.flush()
+        saved, tty = os.dup(1), os.open("/dev/tty", os.O_RDWR)
+        os.dup2(tty, 1)
+        os.close(tty)
+    try:
+        r = picker(hosts, a.query or "")
+    finally:
+        if saved is not None:
+            os.dup2(saved, 1)
+            os.close(saved)
+    if a.print:
+        if r["alias"]:
+            print(r["alias"])
+        return
+    handle_pick(r)
+
+
+def cmd_edit(a):
+    h = find_host(a.alias) or die(f"No server '{a.alias}'.")
+    if h.file != CONFIG and os.path.realpath(h.file) != os.path.realpath(CONFIG):
+        warn(f"The server is in {h.file} — editing it there.")
+    flags = any(v is not None for v in (a.host, a.user, a.port, a.desc, a.tags, a.rename, a.jump))
+    if not flags:
+        if not sys.stdin.isatty():
+            die("Pass at least one option (--host, --user, --port, --desc, --tags, --rename).")
+        print(dim("Enter = keep as is. '-' = clear.\n"))
+        a.rename = ask("Alias", h.alias)
+        a.host = ask("Host", h.opt("HostName"))
+        a.user = ask("User", h.user)
+        a.port = ask("Port", h.port)
+        a.desc = ask("Description", h.desc)
+        a.tags = ask("Tags", ",".join(h.tags))
+        a.jump = ask("ProxyJump (via another server)", h.opt("ProxyJump"))
+
+    def val(v):
+        return "" if v == "-" else v
+
+    opts, meta = {}, {}
+    if a.host is not None: opts["HostName"] = val(a.host)
+    if a.user is not None: opts["User"] = val(a.user)
+    if a.port is not None: opts["Port"] = "" if val(a.port) in ("", "22") else a.port
+    if a.jump is not None: opts["ProxyJump"] = val(a.jump)
+    if a.desc is not None: meta["desc"] = val(a.desc)
+    if a.tags is not None: meta["tags"] = [t.strip() for t in val(a.tags).split(",") if t.strip()]
+    new_alias = None
+    if a.rename and a.rename != h.alias:
+        if find_host(a.rename):
+            die(f"Alias '{a.rename}' already exists.")
+        new_alias = a.rename
+    # don't touch options that didn't change
+    opts = {k: v for k, v in opts.items() if v != h.opt(k) or (v == "" and h.opt(k))}
+    update_block(h, opts, meta, new_alias)
+    if new_alias:
+        rename_state(h.alias, new_alias)
+        pw = has_passwords([h.alias])
+        if pw:
+            p = pw_get(h.alias)
+            pw_set(new_alias, p)
+            pw_del(h.alias)
+    ok(f"Updated {bold(new_alias or h.alias)}")
+
+
+def cmd_desc(a):
+    h = find_host(a.alias) or die(f"No server '{a.alias}'.")
+    update_block(h, new_meta={"desc": " ".join(a.text)})
+    ok(f"Description of {bold(h.alias)} updated")
+
+
+def cmd_tag(a):
+    h = find_host(a.alias) or die(f"No server '{a.alias}'.")
+    tags = list(h.tags)
+    for t in a.tags:
+        if t.startswith("-"):
+            tags = [x for x in tags if x != t[1:]]
+        elif t.lstrip("+") not in tags:
+            tags.append(t.lstrip("+"))
+    update_block(h, new_meta={"tags": tags})
+    ok(f"{bold(h.alias)}: " + (" ".join("#" + t for t in tags) or "no tags"))
+
+
+def cmd_pin(a, value=True):
+    h = find_host(a.alias) or die(f"No server '{a.alias}'.")
+    update_block(h, new_meta={"pinned": value})
+    ok(f"{bold(h.alias)} {'added to favorites ★' if value else 'removed from favorites'}")
+
+
+def cmd_rm(a):
+    h = find_host(a.alias) or die(f"No server '{a.alias}'.")
+    key = os.path.expanduser(h.identity) if h.identity else ""
+    own_key = key.startswith(KEY_DIR + os.sep) and os.path.exists(key)
+    # is the key used by another server?
+    shared = [o.alias for o in load_hosts() if o.alias != h.alias and o.identity and os.path.expanduser(o.identity) == key]
+    print(f"Will remove {bold(h.alias)} ({h.target()}) from {h.file}")
+    if not a.yes and not confirm("Continue?", False):
+        return
+    if a.revoke:
+        require("ssh")
+    if a.revoke and key and os.path.exists(key + ".pub"):
+        info("Removing the public key from the server…")
+        with open(key + ".pub", encoding="utf-8") as f:
+            if revoke_key(h.alias, f.read()):
+                ok("Key removed from the server's authorized_keys")
+            else:
+                warn("Could not remove the key from the server")
+    remove_block(h)
+    ok("Removed from config")
+    if own_key and not a.keep_key and not shared:
+        for p in (key, key + ".pub"):
+            if os.path.exists(p):
+                os.remove(p)
+        ok(f"Deleted key {dim(key)}")
+    elif shared:
+        info(f"The key is also used by: {', '.join(shared)} — keeping it")
+    try:
+        if pw_del(h.alias):
+            ok("Password removed from keyring")
+    except SystemExit:
+        pass
+
+
+def cmd_pass(a):
+    h = find_host(a.alias) or die(f"No server '{a.alias}'.")
+    if a.set:
+        p = getpass(f"New password for {h.alias}: ")
+        if not p:
+            die("Empty password.")
+        pw_set(h.alias, p)
+        ok("Saved in keyring")
+        return
+    if a.rm:
+        pw_del(h.alias)
+        ok("Removed from keyring")
+        return
+    p = pw_get(h.alias)
+    if p is None:
+        die(f"No saved password for {h.alias}. Save one with: sshm pass {h.alias} --set")
+    if a.print:
+        print(p)
+    elif clipboard_copy(p, clear_after=30):
+        ok("Password copied (clipboard clears in 30 s)")
+    else:
+        print(p)
+
+
+def cmd_status(a):
+    hosts = load_hosts()
+    if a.alias:
+        hosts = [h for h in hosts if h.alias in a.alias]
+    res = check_all(hosts, a.timeout)
+    if a.json:
+        print(json.dumps({k: {"status": s, "ms": ms} for k, (s, ms) in res.items()}))
+        return
+    aw = max([len(h.alias) for h in hosts] + [5]) + 2
+    for h in hosts:
+        s, ms = res[h.alias]
+        mark = {"up": green("● online"), "down": red("● unreachable"), "proxy": yellow("◌ via proxy")}[s]
+        print(f"  {bold(h.alias.ljust(aw))}{mark} {dim(f'{ms} ms') if ms is not None else ''}")
+
+
+def cmd_doctor(a):
+    problems = 0
+
+    def check(cond, good, bad, fix=None):
+        nonlocal problems
+        if cond:
+            ok(good)
+        else:
+            problems += 1
+            warn(bad)
+            if fix and a.fix:
+                fix()
+                ok("  → fixed")
+
+    print(bold("Programs"))
+    for tool, (pkg, why) in TOOLS.items():
+        optional = tool in ("git", "wl-copy")
+        if shutil.which(tool):
+            ok(f"{tool} ({why})")
+        elif optional:
+            warn(f"{tool} not found — needed for {why}. Install: sudo apt install {pkg}")
+        else:
+            check(False, "", f"{tool} not found — needed for {why}. Install: sudo apt install {pkg}")
+    if has_secret_lib():
+        ok("libsecret (saved passwords)")
+    else:
+        warn("libsecret not found — saved passwords won't work. Install: sudo apt install gir1.2-secret-1")
+    print(bold("\nSSH files"))
+    st = os.stat(SSH_DIR) if os.path.exists(SSH_DIR) else None
+    check(st and (st.st_mode & 0o077) == 0, "~/.ssh is 700", "~/.ssh should be 700",
+          lambda: os.chmod(SSH_DIR, 0o700))
+    if os.path.exists(CONFIG):
+        m = os.stat(CONFIG).st_mode
+        check((m & 0o022) == 0, "config is not writable by others", "config is writable by others (ssh will refuse it)",
+              lambda: os.chmod(CONFIG, 0o600))
+    hosts = load_hosts()
+    seen = {}
+    for h in hosts:
+        for p in h.patterns:
+            seen.setdefault(p, []).append(h)
+    dups = {k: v for k, v in seen.items() if len(v) > 1}
+    check(not dups, "no duplicate aliases", "duplicate aliases: " + ", ".join(dups))
+    for h in hosts:
+        if h.identity:
+            k = os.path.expanduser(h.identity)
+            if not os.path.exists(k):
+                problems += 1
+                warn(f"{h.alias}: missing key {h.identity}")
+            elif os.stat(k).st_mode & 0o077:
+                check(False, "", f"{h.alias}: key {h.identity} is accessible by others",
+                      lambda k=k: os.chmod(k, 0o600))
+    print()
+    if problems:
+        print(yellow(f"{problems} problem(s).") + ("" if a.fix else dim(" Run 'sshm doctor --fix' to fix automatically.")))
+    else:
+        ok("All good")
+
+
+# --- self-update from git ------------------------------------------------
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+
+
+def git(*args, timeout=30):
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", LC_ALL="C")   # never hang on a password prompt
+    try:
+        return subprocess.run(["git", "-C", REPO_DIR, *args], capture_output=True, text=True,
+                              timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 1, "", "timed out")
+
+
+def update_status():
+    """{'available', 'behind', 'current', 'latest', 'error'} — fetches from the remote."""
+    res = {"available": False, "behind": 0, "current": "", "latest": "", "error": None}
+    if not shutil.which("git"):
+        res["error"] = "git is not installed (sudo apt install git)"
+        return res
+    if not os.path.isdir(os.path.join(REPO_DIR, ".git")):
+        res["error"] = f"{REPO_DIR} is not a git checkout — reinstall with get.sh"
+        return res
+    if git("rev-parse", "--abbrev-ref", "@{u}").returncode != 0:
+        res["error"] = "the current branch has no upstream (git branch -u origin/main)"
+        return res
+    f = git("fetch", "--quiet")
+    if f.returncode != 0:
+        res["error"] = "could not reach the update server: " + (f.stderr.strip().splitlines() or ["offline?"])[-1]
+        return res
+    res["current"] = git("rev-parse", "--short", "HEAD").stdout.strip()
+    res["latest"] = git("rev-parse", "--short", "@{u}").stdout.strip()
+    behind = git("rev-list", "--count", "HEAD..@{u}").stdout.strip()
+    res["behind"] = int(behind) if behind.isdigit() else 0
+    res["available"] = res["behind"] > 0
+    return res
+
+
+def cmd_update(a):
+    st = update_status()
+    if a.check:
+        if a.json:
+            print(json.dumps(st))
+        elif st["error"]:
+            die(st["error"])
+        elif st["available"]:
+            info(f"Update available: {st['behind']} new commit(s) ({st['current']} → {st['latest']}). Run: sshm update")
+        else:
+            ok(f"Up to date ({st['current']})")
+        return
+    if st["error"]:
+        die(st["error"])
+    if not st["available"]:
+        ok(f"Already up to date ({st['current']})")
+        return
+    if git("status", "--porcelain", "--untracked-files=no").stdout.strip():
+        die(f"There are local changes in {REPO_DIR}; commit or stash them first.")
+    log = git("log", "--oneline", "--no-decorate", "HEAD..@{u}").stdout.strip()
+    r = git("merge", "--ff-only", "@{u}")
+    if r.returncode != 0:
+        die("Update failed: " + (r.stderr.strip() or r.stdout.strip()))
+    ok(f"Updated {st['current']} → {st['latest']}")
+    for line in log.splitlines()[:15]:
+        print("   " + dim(line))
+    # re-run the installer: picks up new files/steps; it is idempotent
+    installer = os.path.join(REPO_DIR, "install.sh")
+    if os.path.exists(installer):
+        subprocess.run(["bash", installer, "--quiet"])
+    info("The CLI is updated now. The top bar menu reloads after you log out and back in.")
+
+
+def cmd_export(a):
+    import tarfile
+    out = os.path.expanduser(a.file)
+    files = [CONFIG] + sorted(glob.glob(os.path.join(KEY_DIR, "*")))
+    warn("The archive contains PRIVATE keys. Keep it somewhere safe (keyring passwords are NOT included).")
+    old = os.umask(0o077)
+    try:
+        with tarfile.open(out, "w:gz") as tar:
+            for f in files:
+                if os.path.exists(f):
+                    tar.add(f, arcname=os.path.relpath(f, HOME))
+            if os.path.exists(STATE_FILE):
+                tar.add(STATE_FILE, arcname="sshm-state.json")
+    finally:
+        os.umask(old)
+    os.chmod(out, 0o600)
+    ok(f"Exported to {out} ({len(files) - 1} keys)")
+
+
+def cmd_import(a):
+    import tarfile
+    src = os.path.expanduser(a.file)
+    with tarfile.open(src, "r:gz") as tar:
+        members = [m for m in tar.getmembers() if m.isfile()]
+        names = [m.name for m in members]
+        bad = [n for n in names if n != "sshm-state.json" and not n.startswith(".ssh/")]
+        if bad:
+            die("Unknown archive: " + ", ".join(bad[:5]))
+        if os.path.exists(CONFIG) and load_hosts() and not a.force:
+            die("You already have a ~/.ssh/config with servers. Use --force to replace it (a backup is made).")
+        backup_config()
+        for m in members:
+            dest = STATE_FILE if m.name == "sshm-state.json" else os.path.join(HOME, m.name)
+            os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
+            with tar.extractfile(m) as fsrc, open(dest, "wb") as fdst:
+                shutil.copyfileobj(fsrc, fdst)
+            os.chmod(dest, 0o644 if dest.endswith(".pub") else 0o600)
+    ok(f"Imported {len(members)} files. sshm ls")
+
+
+def cmd_complete(a):
+    """For zsh: 'alias:description' per line."""
+    for h in search_hosts(load_hosts(), ""):
+        d = h.desc or h.target()
+        if h.desc:
+            d = f"{h.desc} ({h.target()})"
+        print(f"{h.alias}:{d.replace(':', chr(92) + ':')}")
+
+
+def cmd_set(a):
+    if a.key is None:
+        cur = load_settings()
+        if a.json:
+            print(json.dumps(cur))
+            return
+        for k, (_d, allowed, desc) in SETTINGS.items():
+            opts = "  ".join(bold(green(v)) if v == cur[k] else dim(v) for v in allowed)
+            print(f"  {bold(k)}  {opts}   {dim(desc + ': ' + allowed[cur[k]])}")
+        print(dim("\nChange with: sshm set <setting> <value>"))
+        return
+    if a.key not in SETTINGS:
+        die(f"No setting '{a.key}'. Available: {', '.join(SETTINGS)}")
+    allowed = SETTINGS[a.key][1]
+    if a.value not in allowed:
+        die(f"Allowed values for {a.key}: " + ", ".join(f"{k} ({v})" for k, v in allowed.items()))
+    save_setting(a.key, a.value)
+    ok(f"{a.key} = {a.value} ({allowed[a.value]})")
+
+
+# ssh options that take a value (to find the host among the arguments)
+SSH_OPTS_WITH_ARG = set("BbcDEeFIiJLlmOoPpQRSWw")
+
+
+def cmd_touch(args):
+    """Called by the zsh ssh wrapper: records that the server was used."""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            i += 1
+            break
+        if a.startswith("-") and len(a) > 1:
+            for j, ch in enumerate(a[1:]):
+                if ch in SSH_OPTS_WITH_ARG:
+                    if j == len(a) - 2:   # the value is in the next argument
+                        i += 1
+                    break
+            i += 1
+            continue
+        break
+    if i >= len(args):
+        return
+    target = args[i]
+    if target.startswith("ssh://"):
+        target = target[6:].split("/")[0]
+    user, host, _ = parse_target(target)
+    hosts = load_hosts()
+    h = find_host(host, hosts)
+    if not h:   # ssh root@1.2.3.4 → the server with this HostName
+        same = [x for x in hosts if x.hostname == host and (not user or not x.user or x.user == user)]
+        h = same[0] if len(same) == 1 else None
+    if h:
+        record_use(h.alias)
+
+
+COMMANDS = {"add", "ls", "list", "info", "connect", "c", "pick", "edit", "desc", "tag", "pin", "unpin",
+            "rm", "remove", "pass", "status", "doctor", "export", "import", "set", "update", "_complete", "help", "-h", "--help"}
+
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="sshm",
+        description="SSH manager. Without arguments it opens the interactive search.",
+        epilog="Examples:\n  sshm add root@1.2.3.4 -a web -d 'Web server'\n  sshm web          connects to (or searches for) 'web'\n  sshm              interactive picker",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = p.add_subparsers(dest="cmd")
+
+    x = sp.add_parser("add", help="new server: key + upload + config")
+    x.add_argument("target", nargs="?", help="[user@]host[:port]")
+    x.add_argument("-a", "--alias")
+    x.add_argument("-p", "--port")
+    x.add_argument("-u", "--user")
+    x.add_argument("-d", "--desc")
+    x.add_argument("-t", "--tags", help="comma-separated")
+    x.add_argument("-J", "--jump", help="ProxyJump via another server/alias")
+    x.add_argument("-k", "--key", help="use an existing private key instead of a new one")
+    x.add_argument("--passphrase", action="store_true", help="protect the new key with a passphrase")
+    g = x.add_mutually_exclusive_group()
+    g.add_argument("--save-password", dest="save_password", action="store_true", default=None)
+    g.add_argument("--no-save-password", dest="save_password", action="store_false")
+    x.add_argument("-c", "--connect", action="store_true", help="connect right after adding")
+    x.set_defaults(fn=cmd_add)
+
+    x = sp.add_parser("ls", aliases=["list"], help="list servers")
+    x.add_argument("query", nargs="?")
+    x.add_argument("-t", "--tag")
+    x.add_argument("-s", "--status", action="store_true", help="check which are online")
+    x.add_argument("--json", action="store_true")
+    x.add_argument("--names", action="store_true")
+    x.set_defaults(fn=cmd_ls)
+
+    x = sp.add_parser("info", help="server details")
+    x.add_argument("alias")
+    x.set_defaults(fn=cmd_info)
+
+    x = sp.add_parser("connect", aliases=["c"], help="connect to a server")
+    x.add_argument("alias")
+    x.add_argument("cmd", nargs=argparse.REMAINDER, help="command to run on the server")
+    x.add_argument("--hold", action="store_true", help="keep the window open on error")
+    x.set_defaults(fn=cmd_connect)
+
+    x = sp.add_parser("pick", help="interactive picker")
+    x.add_argument("query", nargs="?")
+    x.add_argument("--print", action="store_true", help="only print the selected alias")
+    x.set_defaults(fn=cmd_pick)
+
+    x = sp.add_parser("edit", help="edit a server (no options = interactive)")
+    x.add_argument("alias")
+    x.add_argument("--rename")
+    x.add_argument("--host")
+    x.add_argument("--user")
+    x.add_argument("--port")
+    x.add_argument("--desc")
+    x.add_argument("--tags")
+    x.add_argument("--jump")
+    x.set_defaults(fn=cmd_edit)
+
+    x = sp.add_parser("desc", help="set description")
+    x.add_argument("alias")
+    x.add_argument("text", nargs="+")
+    x.set_defaults(fn=cmd_desc)
+
+    x = sp.add_parser("tag", help="tags: sshm tag web prod -old")
+    x.add_argument("alias")
+    x.add_argument("tags", nargs="+")
+    x.set_defaults(fn=cmd_tag)
+
+    x = sp.add_parser("pin", help="add to favorites ★")
+    x.add_argument("alias")
+    x.set_defaults(fn=lambda a: cmd_pin(a, True))
+    x = sp.add_parser("unpin", help="remove from favorites")
+    x.add_argument("alias")
+    x.set_defaults(fn=lambda a: cmd_pin(a, False))
+
+    x = sp.add_parser("rm", aliases=["remove"], help="remove a server")
+    x.add_argument("alias")
+    x.add_argument("--revoke", action="store_true", help="also remove the key from the server")
+    x.add_argument("--keep-key", action="store_true", help="keep the local key")
+    x.add_argument("-y", "--yes", action="store_true")
+    x.set_defaults(fn=cmd_rm)
+
+    x = sp.add_parser("pass", help="password from keyring (copies it by default)")
+    x.add_argument("alias")
+    g = x.add_mutually_exclusive_group()
+    g.add_argument("--set", action="store_true")
+    g.add_argument("--rm", action="store_true")
+    g.add_argument("--print", action="store_true")
+    x.set_defaults(fn=cmd_pass)
+
+    x = sp.add_parser("status", help="which servers are online")
+    x.add_argument("alias", nargs="*")
+    x.add_argument("--timeout", type=float, default=2.0)
+    x.add_argument("--json", action="store_true")
+    x.set_defaults(fn=cmd_status)
+
+    x = sp.add_parser("doctor", help="check permissions and config")
+    x.add_argument("--fix", action="store_true")
+    x.set_defaults(fn=cmd_doctor)
+
+    x = sp.add_parser("export", help="archive with config + keys (for a new machine)")
+    x.add_argument("file", nargs="?", default=f"sshm-backup-{time.strftime('%Y%m%d')}.tar.gz")
+    x.set_defaults(fn=cmd_export)
+
+    x = sp.add_parser("import", help="restore from archive")
+    x.add_argument("file")
+    x.add_argument("--force", action="store_true")
+    x.set_defaults(fn=cmd_import)
+
+    x = sp.add_parser("set", help="settings: sshm set sort recent|alpha")
+    x.add_argument("key", nargs="?")
+    x.add_argument("value", nargs="?")
+    x.add_argument("--json", action="store_true")
+    x.set_defaults(fn=cmd_set)
+
+    x = sp.add_parser("update", help="update sshm from GitHub (--check = only check)")
+    x.add_argument("--check", action="store_true")
+    x.add_argument("--json", action="store_true")
+    x.set_defaults(fn=cmd_update)
+
+    x = sp.add_parser("_complete")
+    x.set_defaults(fn=cmd_complete)
+    return p
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv:
+        return cmd_pick(argparse.Namespace(query="", print=False))
+    if argv[0] == "_touch":
+        return cmd_touch(argv[1:])
+    if argv[0] not in COMMANDS and not argv[0].startswith("-"):
+        argv = ["connect", *argv]   # sshm web  ==  sshm connect web
+    if argv[0] == "help":
+        argv = ["--help"]
+    a = build_parser().parse_args(argv)
+    if not getattr(a, "fn", None):
+        return cmd_pick(argparse.Namespace(query="", print=False))
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print()
+        sys.exit(130)
+    except BrokenPipeError:
+        pass

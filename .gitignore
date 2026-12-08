@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.sshm-tmp
+*.tar.gz
+.vscode/
+.idea/

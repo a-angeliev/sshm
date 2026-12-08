@@ -1,0 +1,138 @@
+# sshm — SSH manager for Linux (GNOME)
+
+One place for all your SSH servers: a CLI with search, one-command server onboarding
+(key → upload → config) and a menu in the GNOME top bar.
+
+**Everything lives in the standard `~/.ssh/config`.** `ssh <alias>` works without sshm too,
+and servers you already have there show up automatically. Descriptions, tags and favorites are a
+JSON comment above the `Host` line:
+
+```
+# sshm: {"desc": "Production web server", "tags": ["prod"], "pinned": true}
+Host web-prod
+    HostName 203.0.113.10
+    User root
+    IdentityFile ~/.ssh/sshm/web-prod_ed25519
+    IdentitiesOnly yes
+```
+
+## Installation
+
+One command on any Linux machine (Ubuntu/Debian get missing packages installed automatically):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/a-angeliev/sshm/main/get.sh | bash
+```
+
+This clones sshm into `~/.local/share/sshm` and runs `install.sh`. Or do it by hand:
+
+```bash
+git clone https://github.com/a-angeliev/sshm.git ~/.local/share/sshm
+~/.local/share/sshm/install.sh     # safe to run again any time
+~/.local/share/sshm/uninstall.sh   # removes sshm, leaves config/keys/passwords alone
+```
+
+The installer checks everything it needs and installs what is missing: `openssh-client` (required),
+`python3` ≥ 3.8 (required), `gir1.2-secret-1` (saved passwords), `git` (updates), `wl-clipboard` (copying).
+Without GNOME the top bar menu is skipped and the CLI works on its own. `sshm doctor` re-checks all of it.
+
+## Updating
+
+```bash
+sshm update --check   # is there a new version?
+sshm update           # install it
+```
+
+The top bar menu checks for updates in the background (shortly after login, then twice a day). When one is
+available, a dot appears on the panel icon and the update button in the menu is highlighted; click it to update.
+
+On Wayland the top bar menu appears after you log out and back in.
+
+The installer first backs up your existing `~/.ssh/config` to `~/.ssh/config.backup-<date-time>`
+(a new copy only if the config changed since the last one). Restore with
+`cp ~/.ssh/config.backup-<date-time> ~/.ssh/config`.
+
+## Adding a server — one command
+
+```bash
+sshm add root@203.0.113.10                       # asks for alias, description, tags, password
+sshm add deploy@example.com:2222 -a web -d "Web server" -t prod,web
+sshm add root@10.0.0.5 -a db -J bastion          # via a jump host
+sshm add root@host -k ~/.ssh/id_ed25519          # with an existing key
+```
+
+What it does:
+1. Checks that the server responds.
+2. Generates a dedicated `ed25519` key in `~/.ssh/sshm/<alias>_ed25519`.
+3. Asks for the password **once** and uploads the public key to `authorized_keys`.
+4. Tests logging in with the key. If anything fails, it deletes the new key and leaves the config untouched.
+5. Adds a `Host` block (before `Host *`, so the general settings don't shadow it). A backup is made before every change.
+6. Optionally saves the password in GNOME Keyring (for `sudo` on the server).
+
+## Connecting
+
+| | |
+|---|---|
+| `sshm` or `s` | interactive search: type part of an alias/IP/description/tag, press Enter |
+| **Alt+S** | the same, from anywhere in the terminal |
+| `sshm web` | connects to `web`; searches if there is no exact match |
+| `ssh <TAB>`, `sshm <TAB>` | completion with descriptions |
+
+In the picker: `↑↓` or `Ctrl-K/N` to move, `Tab` for details, `Ctrl-Y` copies the command,
+`Ctrl-P` toggles favorite ★, `Esc` quits.
+
+**Sort order:** favorites ★ first, then by most recent use, then the rest alphabetically. Servers are
+stored only in `~/.ssh/config`; when each was last used is in `~/.local/state/sshm/state.json`. Usage is
+recorded for connections via `sshm`, Alt+S and the menu, plain `ssh alias` or `ssh user@IP` from zsh, and
+for newly added servers. Switch with `sshm set sort alpha` (alphabetical) or `sshm set sort recent`,
+or with the 🕓 button in the menu. The setting is shared and stored in `~/.config/sshm/settings.json`.
+
+## All commands
+
+```
+sshm ls [query] [-t tag] [-s]     list (-s = check which are online)
+sshm info <alias>                 details: effective host/port, key, fingerprint, last used
+sshm edit <alias>                 interactive edit (or --host/--port/--user/--desc/--tags/--rename/--jump)
+sshm desc <alias> text…           description
+sshm tag <alias> prod -old        add/remove tags
+sshm pin / unpin <alias>          favorites ★
+sshm pass <alias>                 copies the password (clipboard clears after 30 s)
+          --set | --rm | --print
+sshm status                       online check for all servers
+sshm rm <alias> [--revoke]        removes the server (--revoke also removes the key from the server)
+sshm doctor [--fix]               required programs, ~/.ssh permissions, missing keys, duplicate aliases
+sshm export [file]                archive with config + keys (for a new machine)
+sshm import <file>                restore
+sshm set                          settings (sshm set sort recent|alpha)
+sshm update [--check]             update sshm from GitHub
+```
+
+## Top bar menu
+
+An icon at the top right. Clicking it opens a search box (focused right away; Enter connects to the first result)
+and the server list with status (🟢 online / 🔴 unreachable / 🟡 via proxy), tags and description.
+Each server has buttons to copy `ssh <alias>`, the full command without an alias (`ssh user@host -p port`)
+and the password (if saved). Hover a button for 1 second to see what it does.
+At the top are the buttons for sort order, updates, status check, opening `~/.ssh/config`, and **+** for a new server.
+Clicking a server opens a new Ptyxis window connected to it.
+
+The menu reads from `sshm ls --json`, so the CLI and the menu always show the same thing.
+
+## Security
+
+- Passwords are only in GNOME Keyring (encrypted, unlocked by your login).
+- During `add` the password is passed to ssh via `SSH_ASKPASS` (no `sshpass`) and never written anywhere.
+- A new host is accepted automatically on first connect (`StrictHostKeyChecking=accept-new`),
+  but a changed key on a known server is refused.
+- Config backups: `~/.local/state/sshm/backups/` (the last 30).
+- `sshm export` contains private keys — keep the archive somewhere safe.
+
+## Layout
+
+```
+bin/sshm                          CLI (Python 3, no external packages except libsecret for passwords)
+shell/sshm.zsh                    completion, Alt+S, alias s
+gnome-extension/sshm@local/       the GNOME Shell 47–51 extension
+get.sh                            one-line installer (clone + install.sh)
+install.sh / uninstall.sh
+```

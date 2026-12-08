@@ -1,0 +1,8 @@
+{
+  "uuid": "sshm@local",
+  "name": "SSH Manager",
+  "description": "Quick access to the SSH servers in ~/.ssh/config: search, status, copy commands and passwords. Works together with the sshm CLI.",
+  "shell-version": ["47", "48", "49", "50", "51"],
+  "version": 1,
+  "url": ""
+}

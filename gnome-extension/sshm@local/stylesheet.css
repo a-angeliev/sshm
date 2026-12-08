@@ -1,0 +1,115 @@
+/* SSH Manager — follows the GNOME theme colors (dark/light) */
+
+.sshm-menu .popup-menu-content { padding: 6px; }
+
+.sshm-root {
+  width: 440px;
+  spacing: 8px;
+  padding: 4px;
+}
+
+.sshm-header { spacing: 4px; padding: 2px 4px 0 6px; }
+.sshm-title { font-weight: 800; font-size: 1.15em; }
+.sshm-subtitle { font-size: 0.82em; color: rgba(128,128,128,1); padding-top: 1px; }
+
+.sshm-icon-button {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 99px;
+  color: inherit;
+}
+.sshm-icon-button:hover { background-color: rgba(128,128,128,0.18); }
+.sshm-icon-button:active { background-color: rgba(128,128,128,0.30); }
+.sshm-icon-button:focus { box-shadow: inset 0 0 0 2px -st-accent-color; }
+.sshm-accent { background-color: -st-accent-color; color: -st-accent-fg-color; }
+.sshm-accent:hover { background-color: -st-accent-color; color: -st-accent-fg-color; box-shadow: inset 0 0 0 99px rgba(255,255,255,0.12); }
+
+.sshm-search {
+  border-radius: 12px;
+  padding: 8px 10px;
+  margin: 0 2px;
+}
+.sshm-search-icon { icon-size: 14px; padding-right: 6px; color: rgba(128,128,128,1); }
+
+.sshm-scroll { max-height: 480px; }
+.sshm-list { spacing: 2px; }
+
+.sshm-row {
+  border-radius: 12px;
+  padding: 0 4px 0 0;
+}
+.sshm-row:hover { background-color: rgba(128,128,128,0.12); }
+
+.sshm-row-main {
+  border-radius: 12px;
+  padding: 8px 8px 8px 10px;
+  text-align: left;
+  color: inherit;
+}
+.sshm-row-main:focus { box-shadow: inset 0 0 0 2px -st-accent-color; }
+.sshm-row-main:active { background-color: rgba(128,128,128,0.18); }
+
+.sshm-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 99px;
+  margin-right: 12px;
+  background-color: rgba(128,128,128,0.45);
+}
+.sshm-up { background-color: #33d17a; box-shadow: 0 0 6px rgba(51,209,122,0.6); }
+.sshm-down { background-color: #e01b24; }
+.sshm-proxy { background-color: #f6d32d; }
+.sshm-checking { background-color: rgba(128,128,128,0.25); }
+
+.sshm-star { color: #f6d32d; padding-right: 4px; }
+.sshm-alias { font-weight: 700; }
+.sshm-tag {
+  font-size: 0.72em;
+  font-weight: 600;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 99px;
+  background-color: rgba(145,65,172,0.22);
+  color: #c061cb;
+}
+.sshm-target {
+  font-family: monospace;
+  font-size: 0.85em;
+  color: rgba(128,128,128,1);
+  padding-top: 2px;
+}
+.sshm-desc { font-size: 0.86em; padding-top: 2px; color: rgba(160,160,160,1); }
+
+.sshm-actions { spacing: 0; }
+.sshm-actions .sshm-icon-button { width: 30px; height: 30px; }
+.sshm-key { color: #f6d32d; }
+
+.sshm-empty {
+  padding: 20px 12px;
+  text-align: center;
+  color: rgba(128,128,128,1);
+}
+.sshm-footer {
+  font-size: 0.75em;
+  color: rgba(128,128,128,0.9);
+  padding: 2px 6px 0 6px;
+}
+
+.sshm-tooltip {
+  background-color: rgba(24,24,24,0.96);
+  color: #ffffff;
+  font-size: 0.85em;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255,255,255,0.10);
+  box-shadow: 0 2px 8px rgba(0,0,0,0.35);
+}
+
+.sshm-badge {
+  width: 7px;
+  height: 7px;
+  border-radius: 99px;
+  background-color: -st-accent-color;
+  border: 1px solid rgba(0,0,0,0.35);
+}
