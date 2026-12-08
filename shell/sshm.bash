@@ -35,17 +35,17 @@ fi
 # --- completion ---------------------------------------------------------------
 _sshm_complete() {
   local cur=${COMP_WORDS[COMP_CWORD]}
-  local commands="add ls info connect edit desc tag pin unpin rm pass status doctor export import set update"
+  local commands="add ls info connect open edit desc tag pin unpin rm pass status doctor export import set update terminals"
   local hosts
   hosts=$(command sshm ls --names 2>/dev/null)
   if [ "$COMP_CWORD" -eq 1 ]; then
     mapfile -t COMPREPLY < <(compgen -W "$hosts $commands" -- "$cur")
   elif [ "$COMP_CWORD" -eq 2 ]; then
     case ${COMP_WORDS[1]} in
-      info|connect|c|edit|desc|tag|pin|unpin|rm|remove|pass|status)
+      info|connect|c|open|edit|desc|tag|pin|unpin|rm|remove|pass|status)
         mapfile -t COMPREPLY < <(compgen -W "$hosts" -- "$cur") ;;
       set)
-        mapfile -t COMPREPLY < <(compgen -W "sort prod_tags dev_tags" -- "$cur") ;;
+        mapfile -t COMPREPLY < <(compgen -W "sort terminal after_disconnect prod_tags dev_tags" -- "$cur") ;;
       export|import)
         mapfile -t COMPREPLY < <(compgen -f -- "$cur") ;;
     esac

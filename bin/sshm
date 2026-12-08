@@ -47,9 +47,32 @@ SSH_F = ["-F", CONFIG] if "SSHM_CONFIG" in os.environ else []
 KEYRING_SCHEMA = "org.sshm.Password"
 SETTINGS_FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "sshm", "settings.json")
 # setting -> (default value, allowed values, description)
+# terminal id -> (name, argv prefix that runs a command, command must be one string)
+TERMINALS = {
+    "ptyxis": ("Ptyxis", ["ptyxis", "--new-window", "--"], False),
+    "gnome-terminal": ("GNOME Terminal", ["gnome-terminal", "--"], False),
+    "kgx": ("Console", ["kgx", "--"], False),
+    "konsole": ("Konsole", ["konsole", "-e"], False),
+    "kitty": ("kitty", ["kitty"], False),
+    "alacritty": ("Alacritty", ["alacritty", "-e"], False),
+    "wezterm": ("WezTerm", ["wezterm", "start", "--"], False),
+    "ghostty": ("Ghostty", ["ghostty", "-e"], False),
+    "foot": ("foot", ["foot"], False),
+    "xfce4-terminal": ("Xfce Terminal", ["xfce4-terminal", "-x"], False),
+    "terminator": ("Terminator", ["terminator", "-x"], False),
+    "tilix": ("Tilix", ["tilix", "-e"], True),
+    "xterm": ("XTerm", ["xterm", "-e"], False),
+}
+SHELLS = {"bash": "bash", "zsh": "zsh", "fish": "fish"}
+
 SETTINGS = {
     "sort": ("recent", {"recent": "recently used first", "alpha": "alphabetical"},
              "Sort order (favorites ★ always first)"),
+    "terminal": ("default", {"default": "system default", **{k: v[0] for k, v in TERMINALS.items()}},
+                 "Terminal for connections opened from the menu"),
+    "after_disconnect": ("close", {"close": "close the window", "shell": "stay open in your login shell",
+                                   **{k: f"stay open in {k}" for k in SHELLS}},
+                         "When a connection opened from the menu ends"),
 }
 # tag groups that get their own color (prod = red, dev = green, everything else = purple).
 # Matching ignores case and also catches suffixed variants: Prod, PROD, prod-eu, prod2, dev_api…
@@ -1001,6 +1024,105 @@ def cmd_info(a):
         print(f"  {dim(k.ljust(12))} {v}")
 
 
+# --- opening a connection in a terminal window (used by the top bar menu) ----
+def login_shell():
+    try:
+        import pwd
+        sh = pwd.getpwuid(os.getuid()).pw_shell
+    except (ImportError, KeyError):
+        sh = ""
+    return sh or os.environ.get("SHELL", "") or shutil.which("bash") or "/bin/sh"
+
+
+def default_terminal():
+    """(id, name, argv prefix, as_string) of the system default terminal, or None."""
+    if shutil.which("xdg-terminal-exec"):
+        tid = ""
+        try:
+            tid = subprocess.run(["xdg-terminal-exec", "--print-id"], capture_output=True, text=True,
+                                 timeout=3).stdout.strip().split(":")[0]
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        name = tid.removesuffix(".desktop").split(".")[-1] if tid else "xdg-terminal-exec"
+        for k, v in TERMINALS.items():   # nicer name when we know it
+            if k.lower() == name.lower() or v[0].lower() == name.lower():
+                name = v[0]
+        return ("default", name, ["xdg-terminal-exec"], False)
+    for k, (name, prefix, as_string) in TERMINALS.items():
+        if shutil.which(prefix[0]):
+            return (k, name, prefix, as_string)
+    return None
+
+
+def terminal_argv(inner):
+    """Full argv that opens `inner` in the terminal chosen in the settings."""
+    choice = load_settings()["terminal"]
+    if choice != "default" and choice in TERMINALS and shutil.which(TERMINALS[choice][1][0]):
+        _name, prefix, as_string = TERMINALS[choice]
+    else:
+        if choice != "default":
+            warn(f"Terminal '{choice}' is not installed — using the system default.")
+        d = default_terminal()
+        if not d:
+            die("No terminal found. Install one, e.g.: sudo apt install gnome-terminal")
+        _id, _name, prefix, as_string = d
+    return [*prefix, *([shlex.join(inner)] if as_string else inner)]
+
+
+def cmd_open(a):
+    me = os.path.realpath(__file__)
+    if a.add:
+        inner = ["sh", "-c", f"{shlex.quote(me)} add; printf '\\nPress Enter to close… '; read _"]
+    else:
+        if not a.alias:
+            die("Give an alias, or --add.")
+        h = find_host(a.alias) or die(f"No server '{a.alias}'.")
+        after = load_settings()["after_disconnect"]
+        shell = login_shell() if after == "shell" else shutil.which(after) if after in SHELLS else None
+        if after != "close" and not shell:
+            warn(f"Shell '{after}' is not installed — the window will close after the connection.")
+        if shell:   # run ssh inside a local shell, then stay in that shell
+            cmd = shlex.join([me, "connect", h.alias])
+            inner = [shell, "-c", f"{cmd}; exec {shlex.quote(shell)} -i"]
+        else:
+            inner = [me, "connect", "--hold", h.alias]
+    argv = terminal_argv(inner)
+    if a.dry_run:
+        print(json.dumps(argv))
+        return
+    try:
+        subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:
+        die(f"Could not start the terminal: {e}")
+
+
+def cmd_terminals(a):
+    d = default_terminal()
+    terms = [{"id": k, "name": v[0], "installed": bool(shutil.which(v[1][0]))} for k, v in TERMINALS.items()]
+    shells = [{"id": k, "path": shutil.which(v) or ""} for k, v in SHELLS.items()]
+    st = load_settings()
+    data = {"default": {"id": d[0], "name": d[1]} if d else None, "terminals": terms, "shells": shells,
+            "login_shell": login_shell(), "terminal": st["terminal"], "after_disconnect": st["after_disconnect"]}
+    if a.json:
+        print(json.dumps(data))
+        return
+    print(bold("Terminals") + dim("  (sshm set terminal <id>)"))
+    print(f"  {green('●') if st['terminal'] == 'default' else ' '} {'default'.ljust(16)}"
+          f"system default{': ' + d[1] if d else ' — none found'}")
+    for t in terms:
+        if t["installed"]:
+            mark = green("●") if st["terminal"] == t["id"] else " "
+            print(f"  {mark} {t['id'].ljust(16)}{t['name']}")
+    missing = [t["id"] for t in terms if not t["installed"]]
+    print(dim(f"  not installed: {', '.join(missing)}"))
+    print(bold("\nAfter the connection ends") + dim("  (sshm set after_disconnect <value>)"))
+    opts = [("close", "close the window"), ("shell", f"stay open in your login shell ({login_shell()})")]
+    opts += [(sh["id"], f"stay open in {sh['id']}") for sh in shells if sh["path"]]
+    for k, label in opts:
+        print(f"  {green('●') if st['after_disconnect'] == k else ' '} {k.ljust(16)}{label}")
+
+
 def cmd_connect(a):
     require("ssh")
     h = find_host(a.alias)
@@ -1394,6 +1516,9 @@ def cmd_set(a):
             print(json.dumps(cur))
             return
         for k, (_d, allowed, desc) in SETTINGS.items():
+            if k == "terminal":   # long list: show the current one, details in `sshm terminals`
+                print(f"  {bold(k).ljust(18)}{bold(green(cur[k]))}   {dim(desc + ' — see: sshm terminals')}")
+                continue
             opts = "  ".join(bold(green(v)) if v == cur[k] else dim(v) for v in allowed)
             print(f"  {bold(k).ljust(18)}{opts}   {dim(desc + ': ' + allowed[cur[k]])}")
         for k, (default, desc) in LIST_SETTINGS.items():
@@ -1456,7 +1581,7 @@ def cmd_touch(args):
 
 
 COMMANDS = {"add", "ls", "list", "info", "connect", "c", "pick", "edit", "desc", "tag", "pin", "unpin",
-            "rm", "remove", "pass", "status", "doctor", "export", "import", "set", "update", "_complete", "help", "-h", "--help"}
+            "rm", "remove", "pass", "status", "doctor", "export", "import", "set", "update", "open", "terminals", "_complete", "help", "-h", "--help"}
 
 
 def build_parser():
@@ -1568,7 +1693,17 @@ def build_parser():
     x.add_argument("--force", action="store_true")
     x.set_defaults(fn=cmd_import)
 
-    x = sp.add_parser("set", help="settings: sort order, prod/dev tag lists")
+    x = sp.add_parser("open", help="open a connection in a new terminal window (as the menu does)")
+    x.add_argument("alias", nargs="?")
+    x.add_argument("--add", action="store_true", help="open 'sshm add' instead")
+    x.add_argument("--dry-run", action="store_true", help="only print the command")
+    x.set_defaults(fn=cmd_open)
+
+    x = sp.add_parser("terminals", help="installed terminals and shells for 'open'")
+    x.add_argument("--json", action="store_true")
+    x.set_defaults(fn=cmd_terminals)
+
+    x = sp.add_parser("set", help="settings: sort order, terminal, prod/dev tag lists")
     x.add_argument("key", nargs="?")
     x.add_argument("value", nargs="?")
     x.add_argument("--json", action="store_true")

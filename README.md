@@ -132,10 +132,23 @@ An icon at the top right. Clicking it opens a search box (focused right away; En
 and the server list with status (🟢 online / 🔴 unreachable / 🟡 via proxy), tags and description.
 Right-click a server for its menu (for now: **Pin to top** / **Unpin**; ★ favorites stay at the top). Each server has buttons to copy `ssh <alias>`, the full command without an alias (`ssh user@host -p port`)
 and the password (if saved). Hover a button for 1 second to see what it does.
-At the top are the buttons for sort order, updates, status check, opening `~/.ssh/config`, and **+** for a new server.
-Clicking a server opens a new Ptyxis window connected to it.
+At the top are the buttons for sort order, updates, status check, opening `~/.ssh/config`, **+** for a new server and ⚙ settings.
+Clicking a server opens a new terminal window connected to it (which terminal: see Settings).
 
 The menu reads from `sshm ls --json`, so the CLI and the menu always show the same thing.
+
+## Settings
+
+Click ⚙ in the menu (or open the Extensions app → SSH Manager → Settings):
+
+- **Terminal**: which terminal app opens connections from the menu. *System default* by default; every
+  installed terminal is detected (Ptyxis, GNOME Terminal, Console, Konsole, kitty, Alacritty, WezTerm, Ghostty,
+  foot, Xfce Terminal, Terminator, Tilix, XTerm). Your system-wide default is not changed.
+- **When the connection ends**: close the window, or stay open in a local shell (your login shell, bash, zsh, fish).
+- **Sort order** and the **prod/dev tag lists**.
+
+The same settings from the terminal: `sshm set`, `sshm terminals`, `sshm set terminal xterm`,
+`sshm set after_disconnect shell`. `sshm open <alias>` opens a server in a new window exactly like the menu does.
 
 ## Security
 

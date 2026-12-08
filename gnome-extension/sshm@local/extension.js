@@ -243,6 +243,7 @@ class SshmIndicator extends PanelMenu.Button {
         this._updateBtn = this._iconButton('software-update-available-symbolic', () => this._updateTooltip(),
             () => this._onUpdateClicked());
         header.add_child(this._updateBtn);
+        header.add_child(this._iconButton('emblem-system-symbolic', 'Settings', () => this._openSettings()));
         header.add_child(this._iconButton('view-refresh-symbolic', 'Check which servers are online', () => this._refreshStatus()));
         header.add_child(this._iconButton('document-edit-symbolic', 'Open ~/.ssh/config in an editor', () => this._openConfig()));
         header.add_child(this._iconButton('list-add-symbolic', 'Add a new server (key + upload + config)', () => this._addServer(), 'sshm-accent'));
@@ -533,15 +534,35 @@ class SshmIndicator extends PanelMenu.Button {
             this._subtitle.text = `${this._rows.length} servers · ${up} online`;
     }
 
+    // `sshm open` picks the terminal and "after disconnect" behaviour from the settings;
+    // if sshm itself fails, fall back to launching a terminal directly.
+    async _openInTerminal(args, fallback) {
+        try {
+            await run([SSHM, 'open', ...args]);
+        } catch (e) {
+            console.warn(`sshm open: ${e.message}`);
+            spawnTerminal(fallback);
+        }
+    }
+
     _connect(h) {
         this.menu.close();
-        spawnTerminal([SSHM, 'connect', '--hold', h.alias]);
+        this._openInTerminal([h.alias], [SSHM, 'connect', '--hold', h.alias]);
     }
 
     _addServer() {
         this.menu.close();
         const script = `"$0" add; printf '\\nPress Enter to close… '; read _`;
-        spawnTerminal(['bash', '-c', script, SSHM]);
+        this._openInTerminal(['--add'], ['sh', '-c', script, SSHM]);
+    }
+
+    _openSettings() {
+        this.menu.close();
+        try {
+            this._ext.openPreferences();
+        } catch (e) {
+            Main.notifyError('SSH Manager', e.message);
+        }
     }
 
     _openConfig() {

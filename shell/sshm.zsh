@@ -43,6 +43,8 @@ _sshm() {
     'ls:list servers'
     'info:server details'
     'connect:connect to a server'
+    'open:open a server in a new terminal window'
+    'terminals:installed terminals and shells'
     'edit:edit a server'
     'desc:set description'
     'tag:tags'
@@ -53,14 +55,14 @@ _sshm() {
     'status:which are online'
     'export:archive for a new machine'
     'import:restore from archive'
-    'set:settings (sort order)'
+    'set:settings (sort, terminal, tag colors)'
     'update:update sshm from GitHub'
     'doctor:check programs, permissions and config'
   )
   if (( CURRENT == 2 )); then
     _sshm_hosts
     _describe -t commands 'command' cmds
-  elif (( CURRENT == 3 )) && [[ ${words[2]} == (info|connect|c|edit|desc|tag|pin|unpin|rm|remove|pass|status) ]]; then
+  elif (( CURRENT == 3 )) && [[ ${words[2]} == (info|connect|c|open|edit|desc|tag|pin|unpin|rm|remove|pass|status) ]]; then
     _sshm_hosts
   else
     _files
