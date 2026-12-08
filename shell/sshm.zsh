@@ -3,18 +3,31 @@
 #   Alt+S        → opens the server picker from anywhere in the terminal
 #   sshm <TAB>   → aliases with descriptions
 #   ssh <TAB>    → shows the descriptions too
+#
+# Safe by design: it never replaces anything you defined yourself. If you already
+# have an `s`, an `ssh` alias/function or your own Alt+S binding, that part is
+# skipped. Opt out of parts by setting these BEFORE the line that sources this file:
+#   SSHM_NO_ALIAS=1  SSHM_NO_SSH_WRAPPER=1  SSHM_NO_KEYBIND=1
 
 # Only for zsh; never interferes with bash.
 [ -n "${ZSH_VERSION:-}" ] || return 0
 
-alias s='sshm'
+# s → sshm, unless "s" is already taken
+if [[ -z ${SSHM_NO_ALIAS:-} ]] && { [[ ${aliases[s]-} == sshm ]] || ! (( $+aliases[s] || $+functions[s] || $+commands[s] || $+builtins[s] )); }; then
+  alias s='sshm'
+fi
 
 # ssh: records which server was used (for the "recently used" sort order).
 # Runs in the background, doesn't slow the connection; scp/rsync/git are unaffected.
-ssh() {
-  command sshm _touch "$@" &>/dev/null &!
-  command ssh "$@"
-}
+# Skipped if you already have your own ssh alias or function.
+# (`function ssh` syntax: immune to alias expansion, so it can never cause a parse error.)
+if [[ -z ${SSHM_NO_SSH_WRAPPER:-} ]] && ! (( $+aliases[ssh] )) && { ! (( $+functions[ssh] )) || [[ -n ${_SSHM_SSH_WRAPPER-} ]]; }; then
+  _SSHM_SSH_WRAPPER=1
+  function ssh {
+    command sshm _touch "$@" &>/dev/null &!
+    command ssh "$@"
+  }
+fi
 
 # --- completion ---------------------------------------------------------------
 _sshm_hosts() {
@@ -78,4 +91,12 @@ _sshm_widget() {
   fi
 }
 zle -N _sshm_widget
-bindkey '^[s' _sshm_widget
+# only take Alt+S if it still has the zsh default (spell-word) or is free
+if [[ -z ${SSHM_NO_KEYBIND:-} ]]; then
+  _sshm_cur=$(bindkey '^[s' 2>/dev/null)
+  _sshm_cur=${_sshm_cur##* }
+  if [[ -z $_sshm_cur || $_sshm_cur == (spell-word|undefined-key|_sshm_widget) ]]; then
+    bindkey '^[s' _sshm_widget
+  fi
+  unset _sshm_cur
+fi

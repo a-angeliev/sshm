@@ -82,6 +82,15 @@ What it does:
 the installer adds one line to `~/.zshrc` and/or `~/.bashrc` (whichever exist), and each file only activates in
 its own shell. In other shells (fish, …) the `sshm` command works, just without these extras.
 
+**Your shell config is safe:**
+- The installer only *appends one line* (ending in `# sshm`) to `~/.zshrc` / `~/.bashrc`, once, after backing the
+  file up to `~/.zshrc.sshm-backup-<date-time>`. Symlinked dotfiles stay symlinks. Uninstall removes only that line
+  (backup: `~/.zshrc.sshm-before-uninstall-<date-time>`).
+- The line is guarded: if sshm is deleted, it silently does nothing. Nothing runs at shell startup.
+- Nothing of yours is replaced: if you already have an `s`, your own `ssh` alias/function, or your own Alt+S
+  binding, that part is skipped. To turn parts off, set any of these *before* the sshm line:
+  `SSHM_NO_ALIAS=1`, `SSHM_NO_SSH_WRAPPER=1`, `SSHM_NO_KEYBIND=1`.
+
 In the picker: `↑↓` or `Ctrl-K/N` to move, `Tab` for details, `Ctrl-Y` copies the command,
 `Ctrl-P` toggles favorite ★, `Esc` quits.
 

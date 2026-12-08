@@ -98,6 +98,13 @@ for sh in zsh bash; do
     if grep -qF "shell/sshm.$sh" "$rc"; then
         green "$sh integration: already present"
     else
+        # back up first; ">>" only appends and follows symlinks (dotfile managers stay intact)
+        if [ -s "$rc" ]; then
+            rc_backup="$rc.sshm-backup-$(date +%Y%m%d-%H%M%S)"
+            cp -p "$rc" "$rc_backup"
+            info "Backed up ~/${rc##*/} to $rc_backup"
+        fi
+        # make sure our line starts on a new line even if the file has no trailing newline
         printf '\n%s\n' "$(source_line "$sh")" >> "$rc"
         green "$sh integration added to ~/${rc##*/} (alias s, Alt+S, completion)"
     fi
