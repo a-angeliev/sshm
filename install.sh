@@ -11,7 +11,8 @@ EXT_UUID="sshm@local"
 EXT_DIR="$HOME/.local/share/gnome-shell/extensions"
 ZSHRC="$HOME/.zshrc"
 SSH_CONFIG="$HOME/.ssh/config"
-SOURCE_LINE="[ -f \"$DIR/shell/sshm.zsh\" ] && source \"$DIR/shell/sshm.zsh\"  # sshm"
+BASHRC="$HOME/.bashrc"
+source_line() { printf '[ -f "%s" ] && source "%s"  # sshm' "$DIR/shell/sshm.$1" "$DIR/shell/sshm.$1"; }
 QUIET=0
 [ "${1:-}" = "--quiet" ] && QUIET=1
 
@@ -84,17 +85,24 @@ case ":$PATH:" in
     *) [ "$QUIET" = 1 ] || warn "$BIN is not in your PATH yet — log out and back in, or add it to your shell profile." ;;
 esac
 
-# 3. shell integration (zsh)
-if [ -f "$ZSHRC" ]; then
-    if ! grep -qF "shell/sshm.zsh" "$ZSHRC"; then
-        printf '\n%s\n' "$SOURCE_LINE" >> "$ZSHRC"
-        green "zsh integration added to ~/.zshrc (alias s, Alt+S, completion)"
-    else
-        green "zsh integration: already present"
+# 3. shell integration: zsh and bash, each only in its own rc file
+integrated=0
+for sh in zsh bash; do
+    rc="$ZSHRC"; [ "$sh" = bash ] && rc="$BASHRC"
+    # bash: create ~/.bashrc only if bash is the login shell and there is none
+    if [ ! -f "$rc" ] && [ "$sh" = bash ] && [ "$(basename "${SHELL:-}")" = bash ]; then
+        touch "$rc"
     fi
-else
-    info "No ~/.zshrc — skipping shell integration (Alt+S, completion). The sshm command works in any shell."
-fi
+    [ -f "$rc" ] || continue
+    integrated=1
+    if grep -qF "shell/sshm.$sh" "$rc"; then
+        green "$sh integration: already present"
+    else
+        printf '\n%s\n' "$(source_line "$sh")" >> "$rc"
+        green "$sh integration added to ~/${rc##*/} (alias s, Alt+S, completion)"
+    fi
+done
+[ "$integrated" = 1 ] || info "No ~/.zshrc or ~/.bashrc — skipping Alt+S and completion. The sshm command works in any shell."
 
 # 4. ~/.ssh
 mkdir -p "$HOME/.ssh/sshm"

@@ -4,6 +4,9 @@
 #   sshm <TAB>   → aliases with descriptions
 #   ssh <TAB>    → shows the descriptions too
 
+# Only for zsh; never interferes with bash.
+[ -n "${ZSH_VERSION:-}" ] || return 0
+
 alias s='sshm'
 
 # ssh: records which server was used (for the "recently used" sort order).

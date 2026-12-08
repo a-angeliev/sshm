@@ -76,7 +76,11 @@ What it does:
 | `sshm` or `s` | interactive search: type part of an alias/IP/description/tag, press Enter |
 | **Alt+S** | the same, from anywhere in the terminal |
 | `sshm web` | connects to `web`; searches if there is no exact match |
-| `ssh <TAB>`, `sshm <TAB>` | completion with descriptions |
+| `ssh <TAB>`, `sshm <TAB>` | completion (with descriptions in zsh) |
+
+`s` is just a short alias for `sshm` (`s web` = `sshm web`). Alt+S, `s` and completion work in **zsh and bash**;
+the installer adds one line to `~/.zshrc` and/or `~/.bashrc` (whichever exist), and each file only activates in
+its own shell. In other shells (fish, …) the `sshm` command works, just without these extras.
 
 In the picker: `↑↓` or `Ctrl-K/N` to move, `Tab` for details, `Ctrl-Y` copies the command,
 `Ctrl-P` toggles favorite ★, `Esc` quits.
@@ -131,7 +135,7 @@ The menu reads from `sshm ls --json`, so the CLI and the menu always show the sa
 
 ```
 bin/sshm                          CLI (Python 3, no external packages except libsecret for passwords)
-shell/sshm.zsh                    completion, Alt+S, alias s
+shell/sshm.zsh, shell/sshm.bash   completion, Alt+S, alias s, ssh usage tracking
 gnome-extension/sshm@local/       the GNOME Shell 47–51 extension
 get.sh                            one-line installer (clone + install.sh)
 install.sh / uninstall.sh

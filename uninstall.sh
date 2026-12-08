@@ -6,5 +6,7 @@ EXT_UUID="sshm@local"
 gnome-extensions disable "$EXT_UUID" 2>/dev/null || true
 rm -f "$HOME/.local/share/gnome-shell/extensions/$EXT_UUID"
 rm -f "$HOME/.local/bin/sshm"
-[ -f "$HOME/.zshrc" ] && sed -i '/shell\/sshm\.zsh.*# sshm$/d' "$HOME/.zshrc"
+for rc in "$HOME/.zshrc" "$HOME/.bashrc"; do
+    [ -f "$rc" ] && sed -i '/shell\/sshm\.\(zsh\|bash\).*# sshm$/d' "$rc"
+done
 echo "✓ sshm removed. Your servers stay in ~/.ssh/config, keys in ~/.ssh/sshm."
