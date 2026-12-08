@@ -386,8 +386,15 @@ class SshmIndicator extends PanelMenu.Button {
         if (h.pinned)
             line1.add_child(new St.Label({text: '★', style_class: 'sshm-star'}));
         line1.add_child(new St.Label({text: h.alias, style_class: 'sshm-alias'}));
-        for (const t of h.tags ?? [])
-            line1.add_child(new St.Label({text: t, style_class: 'sshm-tag', y_align: Clutter.ActorAlign.CENTER}));
+        // prod = red, dev = green, others = purple (classified by sshm, see `sshm set`)
+        (h.tags ?? []).forEach((t, i) => {
+            const kind = h.tag_kinds?.[i] ?? 'other';
+            line1.add_child(new St.Label({
+                text: t,
+                style_class: `sshm-tag sshm-tag-${kind}`,
+                y_align: Clutter.ActorAlign.CENTER,
+            }));
+        });
         text.add_child(line1);
 
         const user = h.user ? `${h.user}@` : '';

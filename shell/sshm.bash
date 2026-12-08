@@ -45,7 +45,7 @@ _sshm_complete() {
       info|connect|c|edit|desc|tag|pin|unpin|rm|remove|pass|status)
         mapfile -t COMPREPLY < <(compgen -W "$hosts" -- "$cur") ;;
       set)
-        mapfile -t COMPREPLY < <(compgen -W "sort" -- "$cur") ;;
+        mapfile -t COMPREPLY < <(compgen -W "sort prod_tags dev_tags" -- "$cur") ;;
       export|import)
         mapfile -t COMPREPLY < <(compgen -f -- "$cur") ;;
     esac

@@ -132,3 +132,7 @@
 .sshm-context-item:hover, .sshm-context-item:focus { background-color: rgba(128,128,128,0.18); }
 .sshm-context-item-box { spacing: 10px; }
 .sshm-context-icon { color: #f6d32d; }
+
+/* tag colors: prod = red, dev = green, everything else keeps the purple .sshm-tag */
+.sshm-tag-prod { background-color: rgba(224,27,36,0.22); color: #ff7b7b; }
+.sshm-tag-dev  { background-color: rgba(46,194,126,0.22); color: #57e389; }

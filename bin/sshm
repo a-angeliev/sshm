@@ -51,27 +51,63 @@ SETTINGS = {
     "sort": ("recent", {"recent": "recently used first", "alpha": "alphabetical"},
              "Sort order (favorites ★ always first)"),
 }
+# tag groups that get their own color (prod = red, dev = green, everything else = purple).
+# Matching ignores case and also catches suffixed variants: Prod, PROD, prod-eu, prod2, dev_api…
+LIST_SETTINGS = {
+    "prod_tags": (["prod", "prd", "production", "live"], "Tags shown as production (red)"),
+    "dev_tags": (["dev", "devel", "develop", "development"], "Tags shown as development (green)"),
+}
 
 
 def load_settings():
     res = {k: v[0] for k, v in SETTINGS.items()}
+    res.update({k: list(v[0]) for k, v in LIST_SETTINGS.items()})
     try:
         with open(SETTINGS_FILE, encoding="utf-8") as f:
             saved = json.load(f)
         res.update({k: v for k, v in saved.items() if k in SETTINGS and v in SETTINGS[k][1]})
-    except (FileNotFoundError, json.JSONDecodeError):
+        res.update({k: [str(x) for x in v] for k, v in saved.items()
+                    if k in LIST_SETTINGS and isinstance(v, list)})
+    except (FileNotFoundError, json.JSONDecodeError, AttributeError):
         pass
     return res
+
+
+_SETTINGS_CACHE = None
+
+
+def tag_kind(tag):
+    """'prod', 'dev' or 'other' — case-insensitive, also for prod-eu / prod2 / dev_api."""
+    global _SETTINGS_CACHE
+    if _SETTINGS_CACHE is None:
+        _SETTINGS_CACHE = load_settings()
+    t = tag.lower()
+    for kind in ("prod", "dev"):
+        for word in _SETTINGS_CACHE[f"{kind}_tags"]:
+            w = word.lower().strip()
+            if w and (t == w or (t.startswith(w) and t[len(w)] in "-_.:/0123456789")):
+                return kind
+    return "other"
+
+
+def color_tag(tag):
+    kind = tag_kind(tag)
+    return (red if kind == "prod" else green if kind == "dev" else magenta)("#" + tag)
 
 
 def save_setting(key, value):
     cur = load_settings()
     cur[key] = value
+    # store only what differs from the defaults, so improved defaults still reach you
+    defaults = {k: v[0] for k, v in SETTINGS.items()}
+    defaults.update({k: list(v[0]) for k, v in LIST_SETTINGS.items()})
+    changed = {k: v for k, v in cur.items() if v != defaults.get(k)}
     os.makedirs(os.path.dirname(SETTINGS_FILE), exist_ok=True)
     tmp = SETTINGS_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cur, f, indent=1)
+        json.dump(changed, f, indent=1, ensure_ascii=False)
     os.replace(tmp, SETTINGS_FILE)
+
 
 # --- colors -----------------------------------------------------------------
 _TTY = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
@@ -216,6 +252,7 @@ class HostEntry:
             "proxyjump": self.opt("ProxyJump"),
             "desc": self.desc,
             "tags": self.tags,
+            "tag_kinds": [tag_kind(t) for t in self.tags],
             "pinned": self.pinned,
             "file": self.file,
             "managed": self.identity.startswith("~/.ssh/sshm/") or KEY_DIR in os.path.expanduser(self.identity),
@@ -653,7 +690,7 @@ def picker(hosts, query=""):
         curses.curs_set(1)
         curses.use_default_colors()
         for i, col in enumerate([curses.COLOR_CYAN, curses.COLOR_GREEN, curses.COLOR_YELLOW,
-                                 curses.COLOR_MAGENTA, curses.COLOR_BLUE], start=1):
+                                 curses.COLOR_MAGENTA, curses.COLOR_BLUE, curses.COLOR_RED], start=1):
             curses.init_pair(i, col, -1)
         q, sel, top = query, 0, 0
         while True:
@@ -679,10 +716,15 @@ def picker(hosts, query=""):
                     x = 3 + aw
                     scr.addnstr(y, x, h.target().ljust(tw), max(0, W - x), attr | curses.color_pair(2))
                     x += tw
-                    tags = " ".join(f"#{t}" for t in h.tags)
-                    rest = (h.desc + ("  " + tags if tags else "")).strip()
-                    if x < W:
-                        scr.addnstr(y, x, rest, max(0, W - x - 1), attr | curses.A_DIM)
+                    if h.desc and x < W - 1:
+                        scr.addnstr(y, x, h.desc, max(0, W - x - 1), attr | curses.A_DIM)
+                        x += len(h.desc) + 2
+                    for t in h.tags:   # prod = red, dev = green, others = magenta
+                        if x >= W - 1:
+                            break
+                        pair = {"prod": 6, "dev": 2}.get(tag_kind(t), 4)
+                        scr.addnstr(y, x, "#" + t, max(0, W - x - 1), attr | curses.color_pair(pair))
+                        x += len(t) + 2
                 except curses.error:
                     pass
             if not items:
@@ -924,7 +966,7 @@ def cmd_ls(a):
             s, ms = status.get(h.alias, ("?", None))
             dot = {"up": green("●"), "down": red("●"), "proxy": yellow("◌")}.get(s, dim("?")) + " "
         star = yellow("★") if h.pinned else " "
-        tags = " ".join(magenta("#" + t) for t in h.tags)
+        tags = " ".join(color_tag(t) for t in h.tags)
         print(f"{dot}{star} {bold(cyan(h.alias.ljust(aw)))}{green(h.target().ljust(tw))}{h.desc} {tags}".rstrip())
     print(dim(f"\n{len(hosts)} servers · sshm to search · sshm info <alias> for details"))
 
@@ -937,7 +979,7 @@ def cmd_info(a):
     rows = [
         ("Alias", bold(cyan(h.alias)) + (dim("  (" + ", ".join(h.patterns[1:]) + ")") if len(h.patterns) > 1 else "")),
         ("Description", h.desc or dim("—")),
-        ("Tags", " ".join(magenta("#" + t) for t in h.tags) or dim("—")),
+        ("Tags", " ".join(color_tag(t) for t in h.tags) or dim("—")),
         ("Host", eff.get("hostname", h.hostname)),
         ("User", eff.get("user", h.user)),
         ("Port", eff.get("port", h.port)),
@@ -1353,11 +1395,23 @@ def cmd_set(a):
             return
         for k, (_d, allowed, desc) in SETTINGS.items():
             opts = "  ".join(bold(green(v)) if v == cur[k] else dim(v) for v in allowed)
-            print(f"  {bold(k)}  {opts}   {dim(desc + ': ' + allowed[cur[k]])}")
+            print(f"  {bold(k).ljust(18)}{opts}   {dim(desc + ': ' + allowed[cur[k]])}")
+        for k, (default, desc) in LIST_SETTINGS.items():
+            mark = "" if cur[k] == default else yellow("  (custom)")
+            print(f"  {bold(k).ljust(18)}{', '.join(cur[k])}{mark}   {dim(desc)}")
         print(dim("\nChange with: sshm set <setting> <value>"))
+        print(dim("Tag lists: sshm set prod_tags prod,production,live   ·   back to defaults: sshm set prod_tags default"))
+        return
+    if a.key in LIST_SETTINGS:
+        if not a.value:
+            die(f"Give a comma-separated list, e.g.: sshm set {a.key} {','.join(LIST_SETTINGS[a.key][0])}")
+        words = list(LIST_SETTINGS[a.key][0]) if a.value == "default" else \
+            [w.strip() for w in a.value.split(",") if w.strip()]
+        save_setting(a.key, words)
+        ok(f"{a.key} = {', '.join(words)}")
         return
     if a.key not in SETTINGS:
-        die(f"No setting '{a.key}'. Available: {', '.join(SETTINGS)}")
+        die(f"No setting '{a.key}'. Available: {', '.join([*SETTINGS, *LIST_SETTINGS])}")
     allowed = SETTINGS[a.key][1]
     if a.value not in allowed:
         die(f"Allowed values for {a.key}: " + ", ".join(f"{k} ({v})" for k, v in allowed.items()))
@@ -1514,7 +1568,7 @@ def build_parser():
     x.add_argument("--force", action="store_true")
     x.set_defaults(fn=cmd_import)
 
-    x = sp.add_parser("set", help="settings: sshm set sort recent|alpha")
+    x = sp.add_parser("set", help="settings: sort order, prod/dev tag lists")
     x.add_argument("key", nargs="?")
     x.add_argument("value", nargs="?")
     x.add_argument("--json", action="store_true")

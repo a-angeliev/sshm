@@ -100,6 +100,12 @@ recorded for connections via `sshm`, Alt+S and the menu, plain `ssh alias` or `s
 for newly added servers. Switch with `sshm set sort alpha` (alphabetical) or `sshm set sort recent`,
 or with the 🕓 button in the menu. The setting is shared and stored in `~/.config/sshm/settings.json`.
 
+**Tag colors:** production tags are red, development tags green, all others purple, in the menu and the
+terminal. Matching ignores case and catches variants: `prod`, `Prod`, `PROD`, `production`, `prd`, `live`,
+`prod-eu`, `prod2`… and `dev`, `Dev`, `devel`, `develop`, `development`, `dev-api`… (but not `devops` or
+`products`). Change the lists with `sshm set prod_tags prod,production,live` / `sshm set dev_tags …`,
+or go back with `sshm set prod_tags default`.
+
 ## All commands
 
 ```
@@ -116,7 +122,7 @@ sshm rm <alias> [--revoke]        removes the server (--revoke also removes the 
 sshm doctor [--fix]               required programs, ~/.ssh permissions, missing keys, duplicate aliases
 sshm export [file]                archive with config + keys (for a new machine)
 sshm import <file>                restore
-sshm set                          settings (sshm set sort recent|alpha)
+sshm set                          settings: sort order, which tags count as prod/dev
 sshm update [--check]             update sshm from GitHub
 ```
 
